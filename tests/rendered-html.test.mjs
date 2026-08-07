@@ -35,13 +35,15 @@ test("server-renders the MapForge application", async () => {
   assert.match(html, /Generate map files/);
   assert.match(html, /PNG \/ JPG \/ JPEG/);
   assert.match(html, /White \/ free cutoff/);
-  assert.match(html, /default 255 keeps only pure white/);
+  assert.match(html, /crop and clean drafting artifacts/i);
+  assert.match(html, /Scale calibration can/i);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape/i);
 });
 
 test("keeps ROS-compatible defaults and binary PGM generation", async () => {
-  const [page, layout, packageJson, socialImage] = await Promise.all([
+  const [page, editor, layout, packageJson, socialImage] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/CleanupEditor.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
     readFile(new URL("../package.json", import.meta.url), "utf8"),
     stat(new URL("../public/og.png", import.meta.url)),
@@ -61,9 +63,16 @@ test("keeps ROS-compatible defaults and binary PGM generation", async () => {
   assert.match(page, /image\/x-portable-graymap/);
   assert.match(page, /binarizePixels\(/);
   assert.match(page, /pgmBytes\.set\(outputPixels, header\.length\)/);
-  assert.match(page, /Occupancy preview/);
+  assert.match(page, /processedMap\?\.pixels/);
+  assert.match(page, /outputWidth.*processedMap\?\.width/s);
+  assert.match(page, /<CleanupEditor/);
+  assert.match(editor, /Scan and preview/);
+  assert.match(editor, /Apply red removals/);
+  assert.match(editor, /Reachability start/);
+  assert.match(editor, /Scale endpoints/);
   assert.match(layout, /new URL\("\/og\.png", baseUrl\)/);
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
+  assert.match(packageJson, /tests\/\*\.test\.mjs/);
   assert.ok(socialImage.size > 100_000);
 });
 
