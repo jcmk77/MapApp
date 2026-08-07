@@ -3,16 +3,21 @@
 MapForge is a single-page browser application that converts a prepared PNG or
 JPEG floor-plan image into a matching ROS 2 map pair:
 
-- a binary grayscale `P5` PGM image;
+- a binary black-and-white `P5` PGM occupancy image;
 - a YAML configuration file for `nav2_map_server`.
 
 All processing happens locally in the browser. Images are not uploaded to a
 server.
 
+By default, every non-white source pixel is exported as black occupied space,
+while pure white is exported as free space. The adjustable white cutoff can be
+lowered to ignore near-white JPEG compression noise. A cleaned PNG is still
+recommended because drawing annotations will also be classified as occupied.
+
 ## Requirements covered
 
 The application implements FR-01 through FR-18 from
-`PGM Map Generator.pdf`, including supported image upload, source and grayscale
+`PGM Map Generator.pdf`, including supported image upload, source and occupancy
 previews, configurable map metadata, validation, matching filenames, valid YAML,
 and downloadable PGM/YAML output.
 

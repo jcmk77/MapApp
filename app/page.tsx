@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { binarizePixels } from "@/lib/map-processing.mjs";
 
 type ImageMeta = {
   width: number;
@@ -33,6 +34,7 @@ const DEFAULTS = {
   negate: "0",
   occupiedThreshold: "0.65",
   freeThreshold: "0.25",
+  whiteCutoff: "255",
 };
 
 const ACCEPTED_TYPES = new Set(["image/png", "image/jpeg"]);
@@ -71,8 +73,8 @@ function downloadFile(url: string, filename: string) {
 export default function Home() {
   const [settings, setSettings] = useState(DEFAULTS);
   const [previewUrl, setPreviewUrl] = useState("");
-  const [grayscalePreview, setGrayscalePreview] = useState("");
-  const [previewMode, setPreviewMode] = useState<"original" | "grayscale">(
+  const [occupancyPreview, setOccupancyPreview] = useState("");
+  const [previewMode, setPreviewMode] = useState<"original" | "occupancy">(
     "original",
   );
   const [imageMeta, setImageMeta] = useState<ImageMeta | null>(null);
@@ -82,7 +84,7 @@ export default function Home() {
     text: string;
   } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
-  const pixelsRef = useRef<Uint8Array | null>(null);
+  const grayscalePixelsRef = useRef<Uint8Array | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const generatedRef = useRef<GeneratedFiles | null>(null);
 
@@ -112,6 +114,46 @@ export default function Home() {
     };
   }, []);
 
+  useEffect(() => {
+    const grayscalePixels = grayscalePixelsRef.current;
+    const whiteCutoff = Number(settings.whiteCutoff);
+
+    if (
+      !imageMeta ||
+      !grayscalePixels ||
+      !Number.isInteger(whiteCutoff) ||
+      whiteCutoff < 1 ||
+      whiteCutoff > 255
+    ) {
+      setOccupancyPreview("");
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      const occupancyPixels = binarizePixels(grayscalePixels, whiteCutoff);
+      const canvas = document.createElement("canvas");
+      canvas.width = imageMeta.width;
+      canvas.height = imageMeta.height;
+      const context = canvas.getContext("2d");
+
+      if (!context) return;
+
+      const imageData = context.createImageData(canvas.width, canvas.height);
+      for (let source = 0, target = 0; target < occupancyPixels.length; source += 4, target += 1) {
+        const occupancy = occupancyPixels[target];
+        imageData.data[source] = occupancy;
+        imageData.data[source + 1] = occupancy;
+        imageData.data[source + 2] = occupancy;
+        imageData.data[source + 3] = 255;
+      }
+
+      context.putImageData(imageData, 0, 0);
+      setOccupancyPreview(canvas.toDataURL("image/png"));
+    }, 150);
+
+    return () => window.clearTimeout(timer);
+  }, [imageMeta, settings.whiteCutoff]);
+
   const updateSetting = (key: keyof typeof DEFAULTS, value: string) => {
     setSettings((current) => ({ ...current, [key]: value }));
     releaseGeneratedFiles();
@@ -121,6 +163,7 @@ export default function Home() {
   const loadImage = (file: File) => {
     setMessage(null);
     releaseGeneratedFiles();
+    setOccupancyPreview("");
 
     if (!ACCEPTED_TYPES.has(file.type)) {
       setMessage({
@@ -169,16 +212,10 @@ export default function Home() {
         const blue = imageData.data[source + 2] * alpha + 255 * (1 - alpha);
         const gray = Math.round(0.299 * red + 0.587 * green + 0.114 * blue);
         grayscalePixels[target] = gray;
-        imageData.data[source] = gray;
-        imageData.data[source + 1] = gray;
-        imageData.data[source + 2] = gray;
-        imageData.data[source + 3] = 255;
       }
 
-      context.putImageData(imageData, 0, 0);
-      pixelsRef.current = grayscalePixels;
+      grayscalePixelsRef.current = grayscalePixels;
       setPreviewUrl(objectUrl);
-      setGrayscalePreview(canvas.toDataURL("image/png"));
       setPreviewMode("original");
       setImageMeta({
         width: canvas.width,
@@ -220,7 +257,7 @@ export default function Home() {
   const generateFiles = () => {
     setMessage(null);
 
-    if (!imageMeta || !pixelsRef.current) {
+    if (!imageMeta || !grayscalePixelsRef.current) {
       setMessage({
         type: "error",
         text: "Upload a map image before generating files.",
@@ -234,6 +271,7 @@ export default function Home() {
     const originYaw = Number(settings.originYaw);
     const occupiedThreshold = Number(settings.occupiedThreshold);
     const freeThreshold = Number(settings.freeThreshold);
+    const whiteCutoff = Number(settings.whiteCutoff);
     const baseName = cleanBaseName(settings.baseName);
 
     if (!Number.isFinite(resolution) || resolution <= 0) {
@@ -268,6 +306,18 @@ export default function Home() {
       return;
     }
 
+    if (
+      !Number.isInteger(whiteCutoff) ||
+      whiteCutoff < 1 ||
+      whiteCutoff > 255
+    ) {
+      setMessage({
+        type: "error",
+        text: "White cutoff must be a whole number from 1 to 255.",
+      });
+      return;
+    }
+
     if (!baseName) {
       setMessage({
         type: "error",
@@ -281,10 +331,14 @@ export default function Home() {
     const header = new TextEncoder().encode(
       `P5\n# Generated by MapForge ROS\n${imageMeta.width} ${imageMeta.height}\n255\n`,
     );
-    const pgmBuffer = new ArrayBuffer(header.length + pixelsRef.current.length);
+    const outputPixels = binarizePixels(
+      grayscalePixelsRef.current,
+      whiteCutoff,
+    );
+    const pgmBuffer = new ArrayBuffer(header.length + outputPixels.length);
     const pgmBytes = new Uint8Array(pgmBuffer);
     pgmBytes.set(header, 0);
-    pgmBytes.set(pixelsRef.current, header.length);
+    pgmBytes.set(outputPixels, header.length);
     const pgmBlob = new Blob([pgmBuffer], {
       type: "image/x-portable-graymap",
     });
@@ -354,7 +408,7 @@ export default function Home() {
         </h1>
         <p>
           Upload a prepared PNG or JPEG, confirm the map settings, and export a
-          binary grayscale PGM with its matching ROS 2 YAML file.
+          binary occupancy PGM with its matching ROS 2 YAML file.
         </p>
         <div className="hero-notes" aria-label="Application highlights">
           <span>Runs locally in your browser</span>
@@ -424,11 +478,11 @@ export default function Home() {
                   </button>
                   <button
                     type="button"
-                    className={previewMode === "grayscale" ? "active" : ""}
-                    onClick={() => setPreviewMode("grayscale")}
-                    aria-pressed={previewMode === "grayscale"}
+                    className={previewMode === "occupancy" ? "active" : ""}
+                    onClick={() => setPreviewMode("occupancy")}
+                    aria-pressed={previewMode === "occupancy"}
                   >
-                    PGM preview
+                    Occupancy preview
                   </button>
                 </div>
                 <button
@@ -451,8 +505,12 @@ export default function Home() {
                 {/* A local object URL is safe here and preserves the source image exactly. */}
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
-                  src={previewMode === "original" ? previewUrl : grayscalePreview}
-                  alt={`${previewMode === "original" ? "Original" : "Grayscale"} preview of ${imageMeta.name}`}
+                  src={
+                    previewMode === "original"
+                      ? previewUrl
+                      : occupancyPreview || previewUrl
+                  }
+                  alt={`${previewMode === "original" ? "Original" : "Binary occupancy"} preview of ${imageMeta.name}`}
                 />
               </div>
               <div className="image-facts">
@@ -477,8 +535,9 @@ export default function Home() {
           <div className="map-guidance">
             <span className="guidance-icon" aria-hidden="true">i</span>
             <p>
-              Best results come from a cleaned plan: black walls, white free
-              space, and no room labels or dimension lines.
+              Pixels at or above the white cutoff stay white and free; darker
+              pixels become black walls. The default 255 keeps only pure white
+              free. JPEG noise, labels, and dimensions may become obstacles.
             </p>
           </div>
         </article>
@@ -601,6 +660,28 @@ export default function Home() {
                 <option value="0">0 — black occupied</option>
                 <option value="1">1 — white occupied</option>
               </select>
+            </label>
+
+            <label className="field field-wide">
+              <span>White / free cutoff</span>
+              <div className="input-with-suffix compact-suffix">
+                <input
+                  type="number"
+                  min="1"
+                  max="255"
+                  step="1"
+                  value={settings.whiteCutoff}
+                  onChange={(event) =>
+                    updateSetting("whiteCutoff", event.target.value)
+                  }
+                  inputMode="numeric"
+                />
+                <span>pixel value</span>
+              </div>
+              <small>
+                255 keeps only pure white free. Lower it to ignore near-white
+                JPEG compression noise.
+              </small>
             </label>
 
             <label className="field">
