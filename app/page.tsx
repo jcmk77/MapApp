@@ -1,0 +1,740 @@
+"use client";
+
+import {
+  ChangeEvent,
+  DragEvent,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+
+type ImageMeta = {
+  width: number;
+  height: number;
+  size: number;
+  name: string;
+};
+
+type GeneratedFiles = {
+  pgmUrl: string;
+  yamlUrl: string;
+  pgmName: string;
+  yamlName: string;
+  yamlText: string;
+};
+
+const DEFAULTS = {
+  baseName: "ros_map",
+  resolution: "0.05",
+  originX: "0.0",
+  originY: "0.0",
+  originYaw: "0.0",
+  mode: "trinary",
+  negate: "0",
+  occupiedThreshold: "0.65",
+  freeThreshold: "0.25",
+};
+
+const ACCEPTED_TYPES = new Set(["image/png", "image/jpeg"]);
+const MAX_FILE_SIZE = 25 * 1024 * 1024;
+
+function cleanBaseName(value: string) {
+  return value
+    .trim()
+    .replace(/\.(pgm|ya?ml)$/i, "")
+    .replace(/[^a-zA-Z0-9_-]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 80);
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function yamlNumber(value: number) {
+  if (Object.is(value, -0)) return "0.0";
+  if (Number.isInteger(value)) return value.toFixed(1);
+  return String(Number(value.toPrecision(12)));
+}
+
+function downloadFile(url: string, filename: string) {
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+}
+
+export default function Home() {
+  const [settings, setSettings] = useState(DEFAULTS);
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [grayscalePreview, setGrayscalePreview] = useState("");
+  const [previewMode, setPreviewMode] = useState<"original" | "grayscale">(
+    "original",
+  );
+  const [imageMeta, setImageMeta] = useState<ImageMeta | null>(null);
+  const [generated, setGenerated] = useState<GeneratedFiles | null>(null);
+  const [message, setMessage] = useState<{
+    type: "error" | "success";
+    text: string;
+  } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const pixelsRef = useRef<Uint8Array | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const generatedRef = useRef<GeneratedFiles | null>(null);
+
+  const releaseGeneratedFiles = () => {
+    const files = generatedRef.current;
+    if (files) {
+      URL.revokeObjectURL(files.pgmUrl);
+      URL.revokeObjectURL(files.yamlUrl);
+    }
+    generatedRef.current = null;
+    setGenerated(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+    };
+  }, [previewUrl]);
+
+  useEffect(() => {
+    return () => {
+      const files = generatedRef.current;
+      if (files) {
+        URL.revokeObjectURL(files.pgmUrl);
+        URL.revokeObjectURL(files.yamlUrl);
+      }
+    };
+  }, []);
+
+  const updateSetting = (key: keyof typeof DEFAULTS, value: string) => {
+    setSettings((current) => ({ ...current, [key]: value }));
+    releaseGeneratedFiles();
+    setMessage(null);
+  };
+
+  const loadImage = (file: File) => {
+    setMessage(null);
+    releaseGeneratedFiles();
+
+    if (!ACCEPTED_TYPES.has(file.type)) {
+      setMessage({
+        type: "error",
+        text: "Choose a PNG, JPG, or JPEG image.",
+      });
+      return;
+    }
+
+    if (file.size > MAX_FILE_SIZE) {
+      setMessage({
+        type: "error",
+        text: "The image is larger than 25 MB. Choose a smaller file.",
+      });
+      return;
+    }
+
+    const objectUrl = URL.createObjectURL(file);
+    const image = new Image();
+
+    image.onload = () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+
+      if (!context || canvas.width === 0 || canvas.height === 0) {
+        URL.revokeObjectURL(objectUrl);
+        setMessage({
+          type: "error",
+          text: "This image could not be read. Try exporting it again.",
+        });
+        return;
+      }
+
+      context.fillStyle = "#ffffff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0);
+      const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+      const grayscalePixels = new Uint8Array(canvas.width * canvas.height);
+
+      for (let source = 0, target = 0; source < imageData.data.length; source += 4, target += 1) {
+        const alpha = imageData.data[source + 3] / 255;
+        const red = imageData.data[source] * alpha + 255 * (1 - alpha);
+        const green = imageData.data[source + 1] * alpha + 255 * (1 - alpha);
+        const blue = imageData.data[source + 2] * alpha + 255 * (1 - alpha);
+        const gray = Math.round(0.299 * red + 0.587 * green + 0.114 * blue);
+        grayscalePixels[target] = gray;
+        imageData.data[source] = gray;
+        imageData.data[source + 1] = gray;
+        imageData.data[source + 2] = gray;
+        imageData.data[source + 3] = 255;
+      }
+
+      context.putImageData(imageData, 0, 0);
+      pixelsRef.current = grayscalePixels;
+      setPreviewUrl(objectUrl);
+      setGrayscalePreview(canvas.toDataURL("image/png"));
+      setPreviewMode("original");
+      setImageMeta({
+        width: canvas.width,
+        height: canvas.height,
+        size: file.size,
+        name: file.name,
+      });
+
+      const suggestedName = cleanBaseName(file.name.replace(/\.[^.]+$/, ""));
+      if (suggestedName) {
+        setSettings((current) => ({ ...current, baseName: suggestedName }));
+      }
+    };
+
+    image.onerror = () => {
+      URL.revokeObjectURL(objectUrl);
+      setMessage({
+        type: "error",
+        text: "This image could not be decoded. Choose another PNG or JPEG.",
+      });
+    };
+
+    image.src = objectUrl;
+  };
+
+  const handleFileInput = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (file) loadImage(file);
+    event.target.value = "";
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    setIsDragging(false);
+    const file = event.dataTransfer.files?.[0];
+    if (file) loadImage(file);
+  };
+
+  const generateFiles = () => {
+    setMessage(null);
+
+    if (!imageMeta || !pixelsRef.current) {
+      setMessage({
+        type: "error",
+        text: "Upload a map image before generating files.",
+      });
+      return;
+    }
+
+    const resolution = Number(settings.resolution);
+    const originX = Number(settings.originX);
+    const originY = Number(settings.originY);
+    const originYaw = Number(settings.originYaw);
+    const occupiedThreshold = Number(settings.occupiedThreshold);
+    const freeThreshold = Number(settings.freeThreshold);
+    const baseName = cleanBaseName(settings.baseName);
+
+    if (!Number.isFinite(resolution) || resolution <= 0) {
+      setMessage({
+        type: "error",
+        text: "Resolution must be a number greater than zero.",
+      });
+      return;
+    }
+
+    if (![originX, originY, originYaw].every(Number.isFinite)) {
+      setMessage({
+        type: "error",
+        text: "Origin X, Y, and yaw must be valid numbers.",
+      });
+      return;
+    }
+
+    if (
+      !Number.isFinite(occupiedThreshold) ||
+      !Number.isFinite(freeThreshold) ||
+      occupiedThreshold < 0 ||
+      occupiedThreshold > 1 ||
+      freeThreshold < 0 ||
+      freeThreshold > 1 ||
+      freeThreshold >= occupiedThreshold
+    ) {
+      setMessage({
+        type: "error",
+        text: "Thresholds must be between 0 and 1, with free lower than occupied.",
+      });
+      return;
+    }
+
+    if (!baseName) {
+      setMessage({
+        type: "error",
+        text: "Enter a filename using letters, numbers, dashes, or underscores.",
+      });
+      return;
+    }
+
+    const pgmName = `${baseName}.pgm`;
+    const yamlName = `${baseName}.yaml`;
+    const header = new TextEncoder().encode(
+      `P5\n# Generated by MapForge ROS\n${imageMeta.width} ${imageMeta.height}\n255\n`,
+    );
+    const pgmBuffer = new ArrayBuffer(header.length + pixelsRef.current.length);
+    const pgmBytes = new Uint8Array(pgmBuffer);
+    pgmBytes.set(header, 0);
+    pgmBytes.set(pixelsRef.current, header.length);
+    const pgmBlob = new Blob([pgmBuffer], {
+      type: "image/x-portable-graymap",
+    });
+    const yamlText = [
+      `image: ${pgmName}`,
+      `mode: ${settings.mode}`,
+      `resolution: ${yamlNumber(resolution)}`,
+      `origin: [${yamlNumber(originX)}, ${yamlNumber(originY)}, ${yamlNumber(originYaw)}]`,
+      `negate: ${settings.negate}`,
+      `occupied_thresh: ${yamlNumber(occupiedThreshold)}`,
+      `free_thresh: ${yamlNumber(freeThreshold)}`,
+      "",
+    ].join("\n");
+    const yamlBlob = new Blob([yamlText], {
+      type: "application/yaml;charset=utf-8",
+    });
+
+    releaseGeneratedFiles();
+    const files = {
+      pgmUrl: URL.createObjectURL(pgmBlob),
+      yamlUrl: URL.createObjectURL(yamlBlob),
+      pgmName,
+      yamlName,
+      yamlText,
+    };
+    generatedRef.current = files;
+    setGenerated(files);
+    setSettings((current) => ({ ...current, baseName }));
+    setMessage({
+      type: "success",
+      text: "Your ROS map pair is ready to download.",
+    });
+  };
+
+  const resolutionNumber = Number(settings.resolution);
+  const physicalWidth =
+    imageMeta && Number.isFinite(resolutionNumber) && resolutionNumber > 0
+      ? imageMeta.width * resolutionNumber
+      : null;
+  const physicalHeight =
+    imageMeta && Number.isFinite(resolutionNumber) && resolutionNumber > 0
+      ? imageMeta.height * resolutionNumber
+      : null;
+
+  return (
+    <main className="shell">
+      <header className="site-header">
+        <a className="brand" href="#top" aria-label="MapForge ROS home">
+          <span className="brand-mark" aria-hidden="true">
+            <span />
+            <span />
+            <span />
+            <span />
+          </span>
+          <span>MapForge</span>
+        </a>
+        <div className="header-meta">
+          <span className="status-dot" />
+          ROS 2 map utility
+        </div>
+      </header>
+
+      <section className="hero" id="top">
+        <div className="eyebrow">PGM + YAML GENERATOR</div>
+        <h1>
+          Turn a floor plan into a <em>ROS map pair.</em>
+        </h1>
+        <p>
+          Upload a prepared PNG or JPEG, confirm the map settings, and export a
+          binary grayscale PGM with its matching ROS 2 YAML file.
+        </p>
+        <div className="hero-notes" aria-label="Application highlights">
+          <span>Runs locally in your browser</span>
+          <span>No upload to a server</span>
+          <span>Nav2-style defaults</span>
+        </div>
+      </section>
+
+      <section className="workspace" aria-label="Map generation workspace">
+        <article className="panel preview-panel">
+          <div className="panel-heading">
+            <div>
+              <span className="step-number">01</span>
+              <h2>Map image</h2>
+            </div>
+            <span className="panel-kicker">PNG / JPG / JPEG</span>
+          </div>
+
+          {!imageMeta ? (
+            <div
+              className={`drop-zone ${isDragging ? "is-dragging" : ""}`}
+              onDragEnter={(event) => {
+                event.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragOver={(event) => event.preventDefault()}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" || event.key === " ") {
+                  event.preventDefault();
+                  fileInputRef.current?.click();
+                }
+              }}
+              role="button"
+              tabIndex={0}
+            >
+              <input
+                ref={fileInputRef}
+                className="visually-hidden"
+                type="file"
+                accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                onChange={handleFileInput}
+                aria-label="Upload map image"
+              />
+              <div className="upload-glyph" aria-hidden="true">
+                <span />
+              </div>
+              <h3>Drop your floor plan here</h3>
+              <p>or click to choose an image, up to 25 MB</p>
+              <button type="button" className="secondary-button" tabIndex={-1}>
+                Choose image
+              </button>
+            </div>
+          ) : (
+            <div className="loaded-preview">
+              <div className="preview-toolbar">
+                <div className="segmented-control" aria-label="Preview mode">
+                  <button
+                    type="button"
+                    className={previewMode === "original" ? "active" : ""}
+                    onClick={() => setPreviewMode("original")}
+                    aria-pressed={previewMode === "original"}
+                  >
+                    Original
+                  </button>
+                  <button
+                    type="button"
+                    className={previewMode === "grayscale" ? "active" : ""}
+                    onClick={() => setPreviewMode("grayscale")}
+                    aria-pressed={previewMode === "grayscale"}
+                  >
+                    PGM preview
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => fileInputRef.current?.click()}
+                >
+                  Replace
+                </button>
+                <input
+                  ref={fileInputRef}
+                  className="visually-hidden"
+                  type="file"
+                  accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                  onChange={handleFileInput}
+                  aria-label="Replace map image"
+                />
+              </div>
+              <div className="image-stage">
+                {/* A local object URL is safe here and preserves the source image exactly. */}
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={previewMode === "original" ? previewUrl : grayscalePreview}
+                  alt={`${previewMode === "original" ? "Original" : "Grayscale"} preview of ${imageMeta.name}`}
+                />
+              </div>
+              <div className="image-facts">
+                <div>
+                  <span>File</span>
+                  <strong title={imageMeta.name}>{imageMeta.name}</strong>
+                </div>
+                <div>
+                  <span>Pixels</span>
+                  <strong>
+                    {imageMeta.width} × {imageMeta.height}
+                  </strong>
+                </div>
+                <div>
+                  <span>Size</span>
+                  <strong>{formatBytes(imageMeta.size)}</strong>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="map-guidance">
+            <span className="guidance-icon" aria-hidden="true">i</span>
+            <p>
+              Best results come from a cleaned plan: black walls, white free
+              space, and no room labels or dimension lines.
+            </p>
+          </div>
+        </article>
+
+        <article className="panel settings-panel">
+          <div className="panel-heading">
+            <div>
+              <span className="step-number">02</span>
+              <h2>ROS settings</h2>
+            </div>
+            <button
+              type="button"
+              className="text-button"
+              onClick={() => {
+                setSettings(DEFAULTS);
+                releaseGeneratedFiles();
+                setMessage(null);
+              }}
+            >
+              Reset defaults
+            </button>
+          </div>
+
+          <div className="form-grid">
+            <label className="field field-wide">
+              <span>Base filename</span>
+              <div className="input-with-suffix">
+                <input
+                  value={settings.baseName}
+                  onChange={(event) =>
+                    updateSetting("baseName", event.target.value)
+                  }
+                  placeholder="ros_map"
+                  autoComplete="off"
+                />
+                <span>.pgm / .yaml</span>
+              </div>
+            </label>
+
+            <label className="field field-wide">
+              <span>Resolution</span>
+              <div className="input-with-suffix compact-suffix">
+                <input
+                  type="number"
+                  min="0.000001"
+                  step="0.01"
+                  value={settings.resolution}
+                  onChange={(event) =>
+                    updateSetting("resolution", event.target.value)
+                  }
+                  inputMode="decimal"
+                />
+                <span>metres / pixel</span>
+              </div>
+              <small>0.05 means each pixel represents 5 cm.</small>
+            </label>
+
+            <fieldset className="field-group field-wide">
+              <legend>Map origin</legend>
+              <div className="coordinate-grid">
+                <label className="field">
+                  <span>X</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={settings.originX}
+                    onChange={(event) =>
+                      updateSetting("originX", event.target.value)
+                    }
+                    inputMode="decimal"
+                  />
+                </label>
+                <label className="field">
+                  <span>Y</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={settings.originY}
+                    onChange={(event) =>
+                      updateSetting("originY", event.target.value)
+                    }
+                    inputMode="decimal"
+                  />
+                </label>
+                <label className="field">
+                  <span>Yaw</span>
+                  <input
+                    type="number"
+                    step="0.1"
+                    value={settings.originYaw}
+                    onChange={(event) =>
+                      updateSetting("originYaw", event.target.value)
+                    }
+                    inputMode="decimal"
+                  />
+                </label>
+              </div>
+            </fieldset>
+
+            <label className="field">
+              <span>Map mode</span>
+              <select
+                value={settings.mode}
+                onChange={(event) => updateSetting("mode", event.target.value)}
+              >
+                <option value="trinary">trinary</option>
+                <option value="scale">scale</option>
+                <option value="raw">raw</option>
+              </select>
+            </label>
+
+            <label className="field">
+              <span>Negate</span>
+              <select
+                value={settings.negate}
+                onChange={(event) =>
+                  updateSetting("negate", event.target.value)
+                }
+              >
+                <option value="0">0 — black occupied</option>
+                <option value="1">1 — white occupied</option>
+              </select>
+            </label>
+
+            <label className="field">
+              <span>Occupied threshold</span>
+              <input
+                type="number"
+                min="0"
+                max="1"
+                step="0.01"
+                value={settings.occupiedThreshold}
+                onChange={(event) =>
+                  updateSetting("occupiedThreshold", event.target.value)
+                }
+                inputMode="decimal"
+              />
+            </label>
+
+            <label className="field">
+              <span>Free threshold</span>
+              <input
+                type="number"
+                min="0"
+                max="1"
+                step="0.01"
+                value={settings.freeThreshold}
+                onChange={(event) =>
+                  updateSetting("freeThreshold", event.target.value)
+                }
+                inputMode="decimal"
+              />
+            </label>
+          </div>
+
+          {imageMeta && physicalWidth !== null && physicalHeight !== null && (
+            <div className="computed-size">
+              <span>Calculated map size</span>
+              <strong>
+                {physicalWidth.toFixed(2)} m × {physicalHeight.toFixed(2)} m
+              </strong>
+            </div>
+          )}
+
+          {message && (
+            <div
+              className={`notice ${message.type}`}
+              role={message.type === "error" ? "alert" : "status"}
+              aria-live="polite"
+            >
+              <span aria-hidden="true">{message.type === "error" ? "!" : "✓"}</span>
+              {message.text}
+            </div>
+          )}
+
+          <button type="button" className="primary-button" onClick={generateFiles}>
+            <span>Generate map files</span>
+            <span aria-hidden="true">→</span>
+          </button>
+
+          {generated && (
+            <div className="output-card">
+              <div className="output-header">
+                <div>
+                  <span className="step-number">03</span>
+                  <h3>Files ready</h3>
+                </div>
+                <span className="ready-badge">ROS pair</span>
+              </div>
+              <div className="download-row">
+                <div>
+                  <span className="file-tag">PGM</span>
+                  <p>{generated.pgmName}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadFile(generated.pgmUrl, generated.pgmName)
+                  }
+                  aria-label={`Download ${generated.pgmName}`}
+                >
+                  Download
+                </button>
+              </div>
+              <div className="download-row">
+                <div>
+                  <span className="file-tag yaml">YAML</span>
+                  <p>{generated.yamlName}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    downloadFile(generated.yamlUrl, generated.yamlName)
+                  }
+                  aria-label={`Download ${generated.yamlName}`}
+                >
+                  Download
+                </button>
+              </div>
+              <details>
+                <summary>Preview YAML</summary>
+                <pre>{generated.yamlText}</pre>
+              </details>
+            </div>
+          )}
+        </article>
+      </section>
+
+      <section className="how-it-works" aria-labelledby="how-heading">
+        <div>
+          <span className="eyebrow">BEFORE YOU DRIVE</span>
+          <h2 id="how-heading">Format-ready is the first checkpoint.</h2>
+        </div>
+        <div className="checkpoints">
+          <article>
+            <span>1</span>
+            <h3>Prepare</h3>
+            <p>Remove labels and temporary objects. Keep permanent walls clear.</p>
+          </article>
+          <article>
+            <span>2</span>
+            <h3>Generate</h3>
+            <p>Export a matching binary PGM and valid ROS 2 YAML configuration.</p>
+          </article>
+          <article>
+            <span>3</span>
+            <h3>Verify</h3>
+            <p>Load the pair in map_server and compare scale and orientation in RViz.</p>
+          </article>
+        </div>
+      </section>
+
+      <footer>
+        <span>MapForge ROS</span>
+        <p>Files are generated on this device and never leave your browser.</p>
+      </footer>
+    </main>
+  );
+}
