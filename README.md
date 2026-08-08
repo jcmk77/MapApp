@@ -1,13 +1,22 @@
 # MapForge ROS
 
-MapForge is a single-page browser application that turns a PNG or JPEG floor
-plan into a reviewed ROS 2 map pair:
+MapForge is a single-page browser application that turns a PDF, PNG, or JPEG
+floor plan into a reviewed ROS 2 map pair:
 
 - a binary black-and-white `P5` PGM occupancy image;
 - a YAML configuration file for `nav2_map_server`.
 
-All processing happens locally in the browser. Images are not uploaded to a
-server.
+All processing happens locally in the browser. Files are not uploaded to a
+server. PDF uploads are decoded with PDF.js, respect the PDF page rotation, and
+render the selected page at up to 150 DPI. Very large sheets are reduced to a
+safe pixel limit before they enter the same grayscale workflow as images. The
+displayed DPI is raster quality, not ROS map scale; metres per pixel must still
+be calibrated from a known distance.
+
+For multi-page PDFs, previous and next controls select the page to process.
+Changing pages resets crop, cleanup, brush, reachability, and calibration state.
+PDF support is page rasterization, not semantic wall recognition or OCR; every
+rendered page must still be reviewed before it becomes a navigation map.
 
 The hybrid cleanup workflow keeps the source image immutable and lets the user:
 
@@ -28,7 +37,8 @@ The application implements FR-01 through FR-18 from `PGM Map Generator.pdf`,
 including supported image upload, source and occupancy previews, configurable
 map metadata, validation, matching filenames, valid YAML, and downloadable
 PGM/YAML output. The cleanup editor extends those requirements without changing
-the PGM/YAML format.
+the PGM/YAML format. PDF upload and page selection are additional capabilities
+beyond FR-01.
 
 It also includes the ROS map fields used by the reference `catering_bot`
 project: `mode` and the third `origin` value (`yaw`). Defaults match the current

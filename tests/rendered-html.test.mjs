@@ -33,6 +33,7 @@ test("server-renders the MapForge application", async () => {
   assert.match(html, /<title>MapForge ROS \| PGM \+ YAML Generator<\/title>/i);
   assert.match(html, /Turn a floor plan into a/);
   assert.match(html, /Generate map files/);
+  assert.match(html, /PDF \/ PNG \/ JPG \/ JPEG/);
   assert.match(html, /PNG \/ JPG \/ JPEG/);
   assert.match(html, /White \/ free cutoff/);
   assert.match(html, /crop and clean drafting artifacts/i);
@@ -41,12 +42,13 @@ test("server-renders the MapForge application", async () => {
 });
 
 test("keeps ROS-compatible defaults and binary PGM generation", async () => {
-  const [page, editor, layout, packageJson, socialImage] = await Promise.all([
+  const [page, editor, layout, packageJson, socialImage, pdfWorker] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/CleanupEditor.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
     readFile(new URL("../package.json", import.meta.url), "utf8"),
     stat(new URL("../public/og.png", import.meta.url)),
+    stat(new URL("../public/pdf.worker.min.mjs", import.meta.url)),
   ]);
 
   assert.match(page, /resolution: "0\.05"/);
@@ -66,14 +68,25 @@ test("keeps ROS-compatible defaults and binary PGM generation", async () => {
   assert.match(page, /processedMap\?\.pixels/);
   assert.match(page, /outputWidth.*processedMap\?\.width/s);
   assert.match(page, /<CleanupEditor/);
+  assert.match(page, /application\/pdf/);
+  assert.match(page, /import\("pdfjs-dist"\)/);
+  assert.match(page, /PDF page \$\{pageNumber\} of/);
+  assert.match(page, /pdfLoadingTaskRef/);
+  assert.match(page, /pdfRenderTaskRef/);
+  assert.match(page, /workerSrc = "\/pdf\.worker\.min\.mjs"/);
+  assert.match(page, /resolution: DEFAULTS\.resolution/);
+  assert.match(page, /Wait for the selected floor-plan page to finish rendering/);
+  assert.match(page, /disabled=\{isLoadingFile\}/);
   assert.match(editor, /Scan and preview/);
   assert.match(editor, /Apply red removals/);
   assert.match(editor, /Reachability start/);
   assert.match(editor, /Scale endpoints/);
   assert.match(layout, /new URL\("\/og\.png", baseUrl\)/);
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
+  assert.match(packageJson, /"pdfjs-dist": "6\.2\.108"/);
   assert.match(packageJson, /tests\/\*\.test\.mjs/);
   assert.ok(socialImage.size > 100_000);
+  assert.ok(pdfWorker.size > 1_000_000);
 });
 
 test("includes explicit validation for missing files and invalid resolution", async () => {
@@ -82,10 +95,10 @@ test("includes explicit validation for missing files and invalid resolution", as
     "utf8",
   );
 
-  assert.match(page, /Upload a map image before generating files\./);
+  assert.match(page, /Upload a floor plan before generating files\./);
   assert.match(page, /Resolution must be a number greater than zero\./);
   assert.match(page, /freeThreshold >= occupiedThreshold/);
-  assert.match(page, /Choose a PNG, JPG, or JPEG image\./);
+  assert.match(page, /Choose a PDF, PNG, JPG, or JPEG floor plan\./);
   assert.match(page, /White cutoff must be a whole number from 1 to 255\./);
 });
 

@@ -8,8 +8,19 @@ import {
   useRef,
   useState,
 } from "react";
+import type {
+  PDFDocumentLoadingTask,
+  PDFDocumentProxy,
+  RenderTask,
+} from "pdfjs-dist";
 import CleanupEditor from "./CleanupEditor";
 import { binarizePixels } from "../lib/map-processing.mjs";
+import {
+  calculatePdfRenderPlan,
+  isPdfFile,
+  isSupportedMapFile,
+  pdfErrorMessage,
+} from "../lib/pdf-processing.mjs";
 
 type ImageMeta = {
   width: number;
@@ -40,6 +51,18 @@ type ProcessedMap = {
   crop: CropBounds;
 };
 
+type PdfMeta = {
+  pageCount: number;
+  pageNumber: number;
+  dpi: number;
+  wasLimited: boolean;
+};
+
+type PdfSource = {
+  name: string;
+  size: number;
+};
+
 const DEFAULTS = {
   baseName: "ros_map",
   resolution: "0.05",
@@ -53,8 +76,8 @@ const DEFAULTS = {
   whiteCutoff: "255",
 };
 
-const ACCEPTED_TYPES = new Set(["image/png", "image/jpeg"]);
-const MAX_FILE_SIZE = 25 * 1024 * 1024;
+const MAX_IMAGE_FILE_SIZE = 25 * 1024 * 1024;
+const MAX_PDF_FILE_SIZE = 50 * 1024 * 1024;
 
 function cleanBaseName(value: string) {
   return value
@@ -86,6 +109,44 @@ function downloadFile(url: string, filename: string) {
   anchor.remove();
 }
 
+function grayscaleFromCanvas(canvas: HTMLCanvasElement) {
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  if (!context || canvas.width === 0 || canvas.height === 0) {
+    throw new Error("CanvasUnavailable");
+  }
+
+  const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+  const grayscalePixels = new Uint8Array(canvas.width * canvas.height);
+
+  for (
+    let source = 0, target = 0;
+    source < imageData.data.length;
+    source += 4, target += 1
+  ) {
+    const alpha = imageData.data[source + 3] / 255;
+    const red = imageData.data[source] * alpha + 255 * (1 - alpha);
+    const green = imageData.data[source + 1] * alpha + 255 * (1 - alpha);
+    const blue = imageData.data[source + 2] * alpha + 255 * (1 - alpha);
+    grayscalePixels[target] = Math.round(
+      0.299 * red + 0.587 * green + 0.114 * blue,
+    );
+  }
+
+  return grayscalePixels;
+}
+
+function canvasPreviewUrl(canvas: HTMLCanvasElement) {
+  return new Promise<string>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        reject(new Error("PreviewUnavailable"));
+        return;
+      }
+      resolve(URL.createObjectURL(blob));
+    }, "image/png");
+  });
+}
+
 export default function Home() {
   const [settings, setSettings] = useState(DEFAULTS);
   const [previewUrl, setPreviewUrl] = useState("");
@@ -99,6 +160,8 @@ export default function Home() {
     ProcessedMap,
     "pixels"
   > | null>(null);
+  const [pdfMeta, setPdfMeta] = useState<PdfMeta | null>(null);
+  const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [uploadRevision, setUploadRevision] = useState(0);
   const [generated, setGenerated] = useState<GeneratedFiles | null>(null);
   const [message, setMessage] = useState<{
@@ -110,6 +173,12 @@ export default function Home() {
   const processedMapRef = useRef<ProcessedMap | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const generatedRef = useRef<GeneratedFiles | null>(null);
+  const pdfDocumentRef = useRef<PDFDocumentProxy | null>(null);
+  const pdfLoadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
+  const pdfRenderTaskRef = useRef<RenderTask | null>(null);
+  const pdfSourceRef = useRef<PdfSource | null>(null);
+  const sourceRevisionRef = useRef(0);
+  const renderRevisionRef = useRef(0);
 
   const releaseGeneratedFiles = useCallback(() => {
     const files = generatedRef.current;
@@ -119,6 +188,28 @@ export default function Home() {
     }
     generatedRef.current = null;
     setGenerated(null);
+  }, []);
+
+  const disposePdfDocument = useCallback(() => {
+    renderRevisionRef.current += 1;
+    try {
+      pdfRenderTaskRef.current?.cancel();
+    } catch {
+      // A completed render task may already have released its worker resources.
+    }
+    pdfRenderTaskRef.current = null;
+
+    const loadingTask = pdfLoadingTaskRef.current;
+    const document = pdfDocumentRef.current;
+    pdfLoadingTaskRef.current = null;
+    pdfDocumentRef.current = null;
+    pdfSourceRef.current = null;
+
+    if (loadingTask) {
+      void loadingTask.destroy().catch(() => undefined);
+    } else if (document) {
+      void document.cleanup().catch(() => undefined);
+    }
   }, []);
 
   useEffect(() => {
@@ -136,6 +227,13 @@ export default function Home() {
       }
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      sourceRevisionRef.current += 1;
+      disposePdfDocument();
+    };
+  }, [disposePdfDocument]);
 
   useEffect(() => {
     const grayscalePixels = grayscalePixelsRef.current;
@@ -213,94 +311,357 @@ export default function Home() {
     [releaseGeneratedFiles],
   );
 
-  const loadImage = (file: File) => {
-    setMessage(null);
-    releaseGeneratedFiles();
-    setOccupancyPreview("");
-
-    if (!ACCEPTED_TYPES.has(file.type)) {
-      setMessage({
-        type: "error",
-        text: "Choose a PNG, JPG, or JPEG image.",
-      });
-      return;
-    }
-
-    if (file.size > MAX_FILE_SIZE) {
-      setMessage({
-        type: "error",
-        text: "The image is larger than 25 MB. Choose a smaller file.",
-      });
-      return;
-    }
-
-    const objectUrl = URL.createObjectURL(file);
-    const image = new Image();
-
-    image.onload = () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = image.naturalWidth;
-      canvas.height = image.naturalHeight;
-      const context = canvas.getContext("2d", { willReadFrequently: true });
-
-      if (!context || canvas.width === 0 || canvas.height === 0) {
-        URL.revokeObjectURL(objectUrl);
-        setMessage({
-          type: "error",
-          text: "This image could not be read. Try exporting it again.",
-        });
-        return;
+  const commitRaster = useCallback(
+    ({
+      grayscalePixels,
+      width,
+      height,
+      previewObjectUrl,
+      source,
+      revision,
+      nextPdfMeta,
+    }: {
+      grayscalePixels: Uint8Array;
+      width: number;
+      height: number;
+      previewObjectUrl: string;
+      source: PdfSource;
+      revision: number;
+      nextPdfMeta: PdfMeta | null;
+    }) => {
+      if (revision !== sourceRevisionRef.current) {
+        URL.revokeObjectURL(previewObjectUrl);
+        return false;
       }
 
-      context.fillStyle = "#ffffff";
-      context.fillRect(0, 0, canvas.width, canvas.height);
-      context.drawImage(image, 0, 0);
-      const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
-      const grayscalePixels = new Uint8Array(canvas.width * canvas.height);
-
-      for (let source = 0, target = 0; source < imageData.data.length; source += 4, target += 1) {
-        const alpha = imageData.data[source + 3] / 255;
-        const red = imageData.data[source] * alpha + 255 * (1 - alpha);
-        const green = imageData.data[source + 1] * alpha + 255 * (1 - alpha);
-        const blue = imageData.data[source + 2] * alpha + 255 * (1 - alpha);
-        const gray = Math.round(0.299 * red + 0.587 * green + 0.114 * blue);
-        grayscalePixels[target] = gray;
-      }
-
+      releaseGeneratedFiles();
       grayscalePixelsRef.current = grayscalePixels;
       processedMapRef.current = null;
       setProcessedMeta(null);
       setEditorPixels(grayscalePixels);
       setUploadRevision((current) => current + 1);
-      setPreviewUrl(objectUrl);
+      setPreviewUrl(previewObjectUrl);
       setPreviewMode("original");
+      setPdfMeta(nextPdfMeta);
       setImageMeta({
-        width: canvas.width,
-        height: canvas.height,
-        size: file.size,
-        name: file.name,
+        width,
+        height,
+        size: source.size,
+        name: source.name,
       });
 
-      const suggestedName = cleanBaseName(file.name.replace(/\.[^.]+$/, ""));
-      if (suggestedName) {
-        setSettings((current) => ({ ...current, baseName: suggestedName }));
+      const pageSuffix =
+        nextPdfMeta && nextPdfMeta.pageCount > 1
+          ? `_page_${nextPdfMeta.pageNumber}`
+          : "";
+      const suggestedName = cleanBaseName(
+        `${source.name.replace(/\.[^.]+$/, "")}${pageSuffix}`,
+      );
+      setSettings((current) => ({
+        ...current,
+        baseName: suggestedName || current.baseName,
+        // A different page or file can use a different drawing scale.
+        resolution: DEFAULTS.resolution,
+      }));
+      return true;
+    },
+    [releaseGeneratedFiles],
+  );
+
+  const renderPdfPage = useCallback(
+    async (
+      pdfDocument: PDFDocumentProxy,
+      pageNumber: number,
+      source: PdfSource,
+      sourceRevision: number,
+    ) => {
+      if (
+        !Number.isInteger(pageNumber) ||
+        pageNumber < 1 ||
+        pageNumber > pdfDocument.numPages
+      ) {
+        setMessage({ type: "error", text: "Choose a valid PDF page." });
+        return;
+      }
+
+      const renderRevision = ++renderRevisionRef.current;
+      try {
+        pdfRenderTaskRef.current?.cancel();
+      } catch {
+        // Ignore cancellation after a render has already completed.
+      }
+      pdfRenderTaskRef.current = null;
+      releaseGeneratedFiles();
+      setMessage(null);
+      setOccupancyPreview("");
+      setIsLoadingFile(true);
+
+      let page: Awaited<ReturnType<PDFDocumentProxy["getPage"]>> | null = null;
+      let currentRenderTask: RenderTask | null = null;
+      let previewObjectUrl = "";
+
+      try {
+        page = await pdfDocument.getPage(pageNumber);
+        if (
+          sourceRevision !== sourceRevisionRef.current ||
+          renderRevision !== renderRevisionRef.current
+        ) {
+          return;
+        }
+
+        const viewportAt72Dpi = page.getViewport({ scale: 1 });
+        const renderPlan = calculatePdfRenderPlan(
+          viewportAt72Dpi.width,
+          viewportAt72Dpi.height,
+        );
+        const viewport = page.getViewport({ scale: renderPlan.scale });
+        const canvas = document.createElement("canvas");
+        canvas.width = renderPlan.width;
+        canvas.height = renderPlan.height;
+
+        const renderTask = page.render({
+          canvas,
+          viewport,
+          background: "rgb(255, 255, 255)",
+        });
+        currentRenderTask = renderTask;
+        pdfRenderTaskRef.current = renderTask;
+        await renderTask.promise;
+
+        if (
+          sourceRevision !== sourceRevisionRef.current ||
+          renderRevision !== renderRevisionRef.current
+        ) {
+          return;
+        }
+
+        const grayscalePixels = grayscaleFromCanvas(canvas);
+        previewObjectUrl = await canvasPreviewUrl(canvas);
+        if (
+          sourceRevision !== sourceRevisionRef.current ||
+          renderRevision !== renderRevisionRef.current
+        ) {
+          return;
+        }
+        const nextPdfMeta = {
+          pageCount: pdfDocument.numPages,
+          pageNumber,
+          dpi: renderPlan.dpi,
+          wasLimited: renderPlan.wasLimited,
+        };
+        const committed = commitRaster({
+          grayscalePixels,
+          width: canvas.width,
+          height: canvas.height,
+          previewObjectUrl,
+          source,
+          revision: sourceRevision,
+          nextPdfMeta,
+        });
+
+        if (committed) {
+          previewObjectUrl = "";
+          const dpiLabel = Math.round(renderPlan.dpi);
+          setMessage({
+            type: "success",
+            text: `PDF page ${pageNumber} of ${pdfDocument.numPages} rendered locally at ${dpiLabel} DPI${renderPlan.wasLimited ? " (limited for browser memory)" : ""}. This is render quality, not map scale; calibrate before conversion.`,
+          });
+        }
+      } catch (error) {
+        const errorText = pdfErrorMessage(error);
+        if (
+          errorText &&
+          sourceRevision === sourceRevisionRef.current &&
+          renderRevision === renderRevisionRef.current
+        ) {
+          setMessage({ type: "error", text: errorText });
+        }
+      } finally {
+        if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+        page?.cleanup();
+        if (pdfRenderTaskRef.current === currentRenderTask) {
+          pdfRenderTaskRef.current = null;
+        }
+        if (
+          sourceRevision === sourceRevisionRef.current &&
+          renderRevision === renderRevisionRef.current
+        ) {
+          setIsLoadingFile(false);
+        }
+      }
+    },
+    [commitRaster, releaseGeneratedFiles],
+  );
+
+  const loadPdf = async (file: File) => {
+    const sourceRevision = ++sourceRevisionRef.current;
+    disposePdfDocument();
+    releaseGeneratedFiles();
+    setPdfMeta(null);
+    setMessage(null);
+    setOccupancyPreview("");
+    setIsLoadingFile(true);
+
+    const source = { name: file.name, size: file.size };
+
+    try {
+      const [pdfjs, buffer] = await Promise.all([
+        import("pdfjs-dist"),
+        file.arrayBuffer(),
+      ]);
+      if (sourceRevision !== sourceRevisionRef.current) return;
+
+      pdfjs.GlobalWorkerOptions.workerPort = null;
+      pdfjs.GlobalWorkerOptions.workerSrc = "/pdf.worker.min.mjs";
+      const loadingTask = pdfjs.getDocument({
+        data: new Uint8Array(buffer),
+        useSystemFonts: true,
+      });
+      pdfLoadingTaskRef.current = loadingTask;
+      const pdfDocument = await loadingTask.promise;
+
+      if (sourceRevision !== sourceRevisionRef.current) {
+        await loadingTask.destroy().catch(() => undefined);
+        return;
+      }
+
+      if (pdfDocument.numPages < 1) {
+        throw Object.assign(new Error("The PDF contains no pages."), {
+          name: "InvalidPDFException",
+        });
+      }
+
+      pdfDocumentRef.current = pdfDocument;
+      pdfSourceRef.current = source;
+      await renderPdfPage(pdfDocument, 1, source, sourceRevision);
+    } catch (error) {
+      const errorText = pdfErrorMessage(error);
+      if (sourceRevision === sourceRevisionRef.current) {
+        const failedTask = pdfLoadingTaskRef.current;
+        pdfLoadingTaskRef.current = null;
+        pdfDocumentRef.current = null;
+        pdfSourceRef.current = null;
+        if (failedTask) {
+          void failedTask.destroy().catch(() => undefined);
+        }
+        if (errorText) setMessage({ type: "error", text: errorText });
+        setIsLoadingFile(false);
+      }
+    }
+  };
+
+  const loadImage = (file: File) => {
+    const sourceRevision = ++sourceRevisionRef.current;
+    disposePdfDocument();
+    releaseGeneratedFiles();
+    setPdfMeta(null);
+    setMessage(null);
+    setOccupancyPreview("");
+    setIsLoadingFile(true);
+
+    const objectUrl = URL.createObjectURL(file);
+    const image = new Image();
+
+    image.onload = () => {
+      if (sourceRevision !== sourceRevisionRef.current) {
+        URL.revokeObjectURL(objectUrl);
+        return;
+      }
+
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = image.naturalWidth;
+        canvas.height = image.naturalHeight;
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+
+        if (!context || canvas.width === 0 || canvas.height === 0) {
+          throw new Error("CanvasUnavailable");
+        }
+
+        context.fillStyle = "#ffffff";
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(image, 0, 0);
+        const grayscalePixels = grayscaleFromCanvas(canvas);
+        const committed = commitRaster({
+          grayscalePixels,
+          width: canvas.width,
+          height: canvas.height,
+          previewObjectUrl: objectUrl,
+          source: { name: file.name, size: file.size },
+          revision: sourceRevision,
+          nextPdfMeta: null,
+        });
+        if (!committed) return;
+      } catch {
+        URL.revokeObjectURL(objectUrl);
+        setMessage({
+          type: "error",
+          text: "This image could not be read. Try exporting it again.",
+        });
+      } finally {
+        if (sourceRevision === sourceRevisionRef.current) {
+          setIsLoadingFile(false);
+        }
       }
     };
 
     image.onerror = () => {
       URL.revokeObjectURL(objectUrl);
-      setMessage({
-        type: "error",
-        text: "This image could not be decoded. Choose another PNG or JPEG.",
-      });
+      if (sourceRevision === sourceRevisionRef.current) {
+        setIsLoadingFile(false);
+        setMessage({
+          type: "error",
+          text: "This image could not be decoded. Choose another PNG or JPEG.",
+        });
+      }
     };
 
     image.src = objectUrl;
   };
 
+  const loadFile = (file: File) => {
+    if (!isSupportedMapFile(file)) {
+      setMessage({
+        type: "error",
+        text: "Choose a PDF, PNG, JPG, or JPEG floor plan.",
+      });
+      return;
+    }
+
+    const pdf = isPdfFile(file);
+    const maximumSize = pdf ? MAX_PDF_FILE_SIZE : MAX_IMAGE_FILE_SIZE;
+    if (file.size > maximumSize) {
+      setMessage({
+        type: "error",
+        text: pdf
+          ? "The PDF is larger than 50 MB. Choose a smaller file."
+          : "The image is larger than 25 MB. Choose a smaller file.",
+      });
+      return;
+    }
+
+    if (pdf) {
+      void loadPdf(file);
+    } else {
+      loadImage(file);
+    }
+  };
+
+  const selectPdfPage = (pageNumber: number) => {
+    const pdfDocument = pdfDocumentRef.current;
+    const source = pdfSourceRef.current;
+    if (!pdfDocument || !source) return;
+    void renderPdfPage(
+      pdfDocument,
+      pageNumber,
+      source,
+      sourceRevisionRef.current,
+    );
+  };
+
   const handleFileInput = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (file) loadImage(file);
+    if (file) loadFile(file);
     event.target.value = "";
   };
 
@@ -308,16 +669,24 @@ export default function Home() {
     event.preventDefault();
     setIsDragging(false);
     const file = event.dataTransfer.files?.[0];
-    if (file) loadImage(file);
+    if (file) loadFile(file);
   };
 
   const generateFiles = () => {
     setMessage(null);
 
+    if (isLoadingFile) {
+      setMessage({
+        type: "error",
+        text: "Wait for the selected floor-plan page to finish rendering.",
+      });
+      return;
+    }
+
     if (!imageMeta || !grayscalePixelsRef.current) {
       setMessage({
         type: "error",
-        text: "Upload a map image before generating files.",
+        text: "Upload a floor plan before generating files.",
       });
       return;
     }
@@ -468,8 +837,9 @@ export default function Home() {
           Turn a floor plan into a <em>ROS map pair.</em>
         </h1>
         <p>
-          Upload a floor plan, crop and clean drafting artifacts, calibrate its
-          scale, then export a reviewed occupancy PGM with matching ROS 2 YAML.
+          Upload an image or PDF floor plan, crop and clean drafting artifacts,
+          calibrate its scale, then export a reviewed occupancy PGM with
+          matching ROS 2 YAML.
         </p>
         <div className="hero-notes" aria-label="Application highlights">
           <span>Runs locally in your browser</span>
@@ -485,12 +855,12 @@ export default function Home() {
               <span className="step-number">01</span>
               <h2>Map image</h2>
             </div>
-            <span className="panel-kicker">PNG / JPG / JPEG</span>
+            <span className="panel-kicker">PDF / PNG / JPG / JPEG</span>
           </div>
 
           {!imageMeta ? (
             <div
-              className={`drop-zone ${isDragging ? "is-dragging" : ""}`}
+              className={`drop-zone ${isDragging ? "is-dragging" : ""} ${isLoadingFile ? "is-loading" : ""}`}
               onDragEnter={(event) => {
                 event.preventDefault();
                 setIsDragging(true);
@@ -507,22 +877,25 @@ export default function Home() {
               }}
               role="button"
               tabIndex={0}
+              aria-busy={isLoadingFile}
             >
               <input
                 ref={fileInputRef}
                 className="visually-hidden"
                 type="file"
-                accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
                 onChange={handleFileInput}
-                aria-label="Upload map image"
+                aria-label="Upload floor plan PDF or image"
               />
               <div className="upload-glyph" aria-hidden="true">
                 <span />
               </div>
-              <h3>Drop your floor plan here</h3>
-              <p>or click to choose an image, up to 25 MB</p>
+              <h3>
+                {isLoadingFile ? "Reading your floor plan…" : "Drop your floor plan here"}
+              </h3>
+              <p>PDF up to 50 MB, or PNG / JPG up to 25 MB</p>
               <button type="button" className="secondary-button" tabIndex={-1}>
-                Choose image
+                Choose file
               </button>
             </div>
           ) : (
@@ -557,12 +930,44 @@ export default function Home() {
                   ref={fileInputRef}
                   className="visually-hidden"
                   type="file"
-                  accept=".png,.jpg,.jpeg,image/png,image/jpeg"
+                  accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
                   onChange={handleFileInput}
-                  aria-label="Replace map image"
+                  aria-label="Replace floor plan PDF or image"
                 />
               </div>
-              <div className="image-stage">
+              {pdfMeta && (
+                <div className="pdf-page-bar" aria-label="PDF page controls">
+                  <div>
+                    <button
+                      type="button"
+                      onClick={() => selectPdfPage(pdfMeta.pageNumber - 1)}
+                      disabled={isLoadingFile || pdfMeta.pageNumber <= 1}
+                      aria-label="Previous PDF page"
+                    >
+                      ←
+                    </button>
+                    <strong>
+                      PDF page {pdfMeta.pageNumber} of {pdfMeta.pageCount}
+                    </strong>
+                    <button
+                      type="button"
+                      onClick={() => selectPdfPage(pdfMeta.pageNumber + 1)}
+                      disabled={
+                        isLoadingFile || pdfMeta.pageNumber >= pdfMeta.pageCount
+                      }
+                      aria-label="Next PDF page"
+                    >
+                      →
+                    </button>
+                  </div>
+                  <span>
+                    {Math.round(pdfMeta.dpi)} DPI render quality
+                    {pdfMeta.wasLimited ? " · memory limited" : ""}
+                    {" · calibrate map scale separately"}
+                  </span>
+                </div>
+              )}
+              <div className={`image-stage ${isLoadingFile ? "is-rendering" : ""}`}>
                 {/* A local object URL is safe here and preserves the source image exactly. */}
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
@@ -573,8 +978,13 @@ export default function Home() {
                   }
                   alt={`${previewMode === "original" ? "Original" : "Binary occupancy"} preview of ${imageMeta.name}`}
                 />
+                {isLoadingFile && (
+                  <div className="rendering-badge" role="status">
+                    Rendering PDF page…
+                  </div>
+                )}
               </div>
-              <div className="image-facts">
+              <div className={`image-facts ${pdfMeta ? "has-pdf" : ""}`}>
                 <div>
                   <span>File</span>
                   <strong title={imageMeta.name}>{imageMeta.name}</strong>
@@ -585,6 +995,12 @@ export default function Home() {
                     {imageMeta.width} × {imageMeta.height}
                   </strong>
                 </div>
+                {pdfMeta && (
+                  <div>
+                    <span>Source</span>
+                    <strong>PDF page {pdfMeta.pageNumber}</strong>
+                  </div>
+                )}
                 <div>
                   <span>Size</span>
                   <strong>{formatBytes(imageMeta.size)}</strong>
@@ -598,7 +1014,9 @@ export default function Home() {
             <p>
               This first preview is only the raw threshold. Use the cleanup
               editor below to review suggested removals, correct walls, test
-              connectivity, and calibrate scale before export.
+              connectivity, and calibrate scale before export. PDF pages are
+              rendered locally first; the app does not assume every PDF is a
+              navigable floor plan.
             </p>
           </div>
         </article>
@@ -816,8 +1234,13 @@ export default function Home() {
             </div>
           )}
 
-          <button type="button" className="primary-button" onClick={generateFiles}>
-            <span>Generate map files</span>
+          <button
+            type="button"
+            className="primary-button"
+            onClick={generateFiles}
+            disabled={isLoadingFile}
+          >
+            <span>{isLoadingFile ? "Rendering floor plan…" : "Generate map files"}</span>
             <span aria-hidden="true">→</span>
           </button>
 

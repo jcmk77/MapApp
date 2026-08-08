@@ -606,6 +606,17 @@ fieldset.cleanup-section {
   transform: translateY(-2px);
 }
 
+.drop-zone.is-loading .upload-glyph {
+  animation: upload-pulse 1.1s ease-in-out infinite alternate;
+}
+
+@keyframes upload-pulse {
+  to {
+    transform: translateY(-5px);
+    box-shadow: 10px 15px 0 var(--mint);
+  }
+}
+
 .upload-glyph {
   position: relative;
   width: 76px;
@@ -719,7 +730,48 @@ fieldset.cleanup-section {
   font-weight: 700;
 }
 
+.pdf-page-bar {
+  margin: -2px 0 13px;
+  padding: 9px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f6f5f0;
+  color: var(--ink-soft);
+  font-size: 0.72rem;
+}
+
+.pdf-page-bar div {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.pdf-page-bar strong {
+  color: var(--ink);
+  font-size: 0.75rem;
+}
+
+.pdf-page-bar button {
+  width: 30px;
+  height: 30px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.pdf-page-bar button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .image-stage {
+  position: relative;
   height: 370px;
   padding: 16px;
   display: flex;
@@ -735,6 +787,25 @@ fieldset.cleanup-section {
     linear-gradient(45deg, #e8e8e2 25%, #f8f7f2 25%) 10px -10px / 20px 20px;
 }
 
+.image-stage.is-rendering img {
+  opacity: 0.45;
+}
+
+.rendering-badge {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  padding: 9px 12px;
+  transform: translate(-50%, -50%);
+  border-radius: 999px;
+  background: var(--navy);
+  color: #fff;
+  box-shadow: 0 8px 24px rgba(16, 37, 45, 0.2);
+  font-size: 0.75rem;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .image-stage img {
   max-width: 100%;
   max-height: 100%;
@@ -747,6 +818,10 @@ fieldset.cleanup-section {
   display: grid;
   grid-template-columns: minmax(0, 1.5fr) 1fr 0.7fr;
   gap: 8px;
+}
+
+.image-facts.has-pdf {
+  grid-template-columns: minmax(0, 1.5fr) 1fr 0.8fr 0.7fr;
 }
 
 .image-facts div {
@@ -999,9 +1074,15 @@ fieldset.cleanup-section {
   transition: background-color 160ms ease, transform 160ms ease;
 }
 
-.primary-button:hover {
+.primary-button:hover:not(:disabled) {
   background: var(--orange-dark);
   transform: translateY(-1px);
+}
+
+.primary-button:disabled {
+  cursor: progress;
+  opacity: 0.58;
+  box-shadow: none;
 }
 
 .primary-button span:last-child {
@@ -1287,8 +1368,17 @@ footer p {
     grid-template-columns: 1fr 1fr;
   }
 
+  .image-facts.has-pdf {
+    grid-template-columns: 1fr 1fr;
+  }
+
   .image-facts div:first-child {
     grid-column: 1 / -1;
+  }
+
+  .pdf-page-bar {
+    align-items: flex-start;
+    flex-direction: column;
   }
 
   .form-grid {
@@ -1356,6 +1446,8 @@ footer p {
   *,
   *::before,
   *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
     transition: none !important;
   }
