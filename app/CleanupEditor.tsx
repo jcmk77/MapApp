@@ -16,6 +16,7 @@ import {
   paintCircle,
   resolutionFromCalibration,
 } from "../lib/preprocessing.mjs";
+import { isMaskPixelSet } from "../lib/map-preview.mjs";
 
 type CropBounds = {
   left: number;
@@ -329,8 +330,11 @@ export default function CleanupEditor({
         const isSuggested =
           suggestionPreview?.width === renderWidth &&
           suggestionPreview.height === renderHeight
-            ? suggestionPreview.mask[displayY * renderWidth + displayX] !== 0
-            : suggestion?.[sourceIndex] !== 0;
+            ? isMaskPixelSet(
+                suggestionPreview.mask,
+                displayY * renderWidth + displayX,
+              )
+            : isMaskPixelSet(suggestion, sourceIndex);
 
         if (isSuggested) {
           imageData.data[targetIndex] = 230;

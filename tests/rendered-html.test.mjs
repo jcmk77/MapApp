@@ -81,6 +81,8 @@ test("keeps ROS-compatible defaults and binary PGM generation", async () => {
   assert.match(editor, /Apply red removals/);
   assert.match(editor, /Reachability start/);
   assert.match(editor, /Scale endpoints/);
+  assert.match(editor, /isMaskPixelSet\(suggestion, sourceIndex\)/);
+  assert.doesNotMatch(editor, /suggestion\?\.\[sourceIndex\] !== 0/);
   assert.match(layout, /new URL\("\/og\.png", baseUrl\)/);
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
   assert.match(packageJson, /"pdfjs-dist": "6\.2\.108"/);
