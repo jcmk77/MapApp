@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import { readFile, stat } from "node:fs/promises";
 import test from "node:test";
-import { binarizePixels } from "../lib/map-processing.mjs";
+import { calculatePdfRenderDpi } from "../lib/pdf-processing.mjs";
+import { adjustOriginForCrop } from "../lib/preprocessing.mjs";
+
+function sourceSection(source, startMarker, endMarker) {
+  const start = source.indexOf(startMarker);
+  const end = source.indexOf(endMarker, start + startMarker.length);
+  assert.notEqual(start, -1, `Missing source marker: ${startMarker}`);
+  assert.notEqual(end, -1, `Missing source marker: ${endMarker}`);
+  return source.slice(start, end);
+}
 
 async function render() {
   const workerUrl = new URL("../dist/server/index.js", import.meta.url);
@@ -32,23 +41,32 @@ test("server-renders the MapForge application", async () => {
   const html = await response.text();
   assert.match(html, /<title>MapForge ROS \| PGM \+ YAML Generator<\/title>/i);
   assert.match(html, /Turn a floor plan into a/);
-  assert.match(html, /Generate map files/);
+  assert.match(html, /Complete both confirmations to export/);
   assert.match(html, /PDF \/ PNG \/ JPG \/ JPEG/);
   assert.match(html, /PNG \/ JPG \/ JPEG/);
   assert.match(html, /White \/ free cutoff/);
   assert.match(html, /crop and clean drafting artifacts/i);
-  assert.match(html, /Scale calibration can/i);
+  assert.match(html, /Full-sheet map origin/i);
   assert.doesNotMatch(html, /codex-preview|Your site is taking shape/i);
 });
 
-test("keeps ROS-compatible defaults and binary PGM generation", async () => {
-  const [page, editor, layout, packageJson, socialImage, pdfWorker] = await Promise.all([
+test("keeps ROS-compatible defaults and exact reviewed trinary export", async () => {
+  const [
+    page,
+    editor,
+    layout,
+    packageJson,
+    socialImage,
+    pdfWorker,
+    trinary,
+  ] = await Promise.all([
     readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/CleanupEditor.tsx", import.meta.url), "utf8"),
     readFile(new URL("../app/layout.tsx", import.meta.url), "utf8"),
     readFile(new URL("../package.json", import.meta.url), "utf8"),
     stat(new URL("../public/og.png", import.meta.url)),
     stat(new URL("../public/pdf.worker.min.mjs", import.meta.url)),
+    readFile(new URL("../lib/trinary-occupancy.mjs", import.meta.url), "utf8"),
   ]);
 
   assert.match(page, /resolution: "0\.05"/);
@@ -63,10 +81,17 @@ test("keeps ROS-compatible defaults and binary PGM generation", async () => {
   assert.match(page, /image: \$\{pgmName\}/);
   assert.match(page, /new Blob\(\[pgmBuffer\]/);
   assert.match(page, /image\/x-portable-graymap/);
-  assert.match(page, /binarizePixels\(/);
+  assert.match(page, /classifyExteriorUnknown\(/);
+  assert.match(page, /const outputPixels = finalSnapshot\.pixels/);
   assert.match(page, /pgmBytes\.set\(outputPixels, header\.length\)/);
-  assert.match(page, /processedMap\?\.pixels/);
-  assert.match(page, /outputWidth.*processedMap\?\.width/s);
+  assert.doesNotMatch(page, /processedMap\?\.pixels/);
+  assert.match(page, /finalSnapshot\.revision !== mapRevisionRef\.current/);
+  assert.match(page, /confirmedMapRevision !== finalSnapshot\.revision/);
+  assert.match(page, /mode: trinary/);
+  assert.match(page, /negate: 0/);
+  assert.match(trinary, /TRINARY_OCCUPIED = 0/);
+  assert.match(trinary, /TRINARY_UNKNOWN = 127/);
+  assert.match(trinary, /TRINARY_FREE = 255/);
   assert.match(page, /<CleanupEditor/);
   assert.match(page, /application\/pdf/);
   assert.match(page, /import\("pdfjs-dist"\)/);
@@ -77,6 +102,15 @@ test("keeps ROS-compatible defaults and binary PGM generation", async () => {
   assert.match(page, /resolution: DEFAULTS\.resolution/);
   assert.match(page, /Wait for the selected floor-plan page to finish rendering/);
   assert.match(page, /disabled=\{isLoadingFile\}/);
+  assert.match(page, /resolutionLocked=\{Boolean\(pdfMeta\)\}/);
+  assert.match(editor, /disabled=\{resolutionLocked\}/);
+  for (const [startMarker, endMarker] of [
+    ["<span>Map mode</span>", "<span>Negate</span>"],
+    ["<span>Negate</span>", "<span>White / free cutoff</span>"],
+    ["<span>Occupied threshold</span>", "<span>Free threshold</span>"],
+  ]) {
+    assert.match(sourceSection(page, startMarker, endMarker), /disabled/);
+  }
   assert.match(editor, /Scan and preview/);
   assert.match(editor, /Apply red removals/);
   assert.match(editor, /Reachability start/);
@@ -89,6 +123,119 @@ test("keeps ROS-compatible defaults and binary PGM generation", async () => {
   assert.match(packageJson, /tests\/\*\.test\.mjs/);
   assert.ok(socialImage.size > 100_000);
   assert.ok(pdfWorker.size > 1_000_000);
+});
+
+test("ties PDF scale confirmation to the successfully rendered raster", async () => {
+  const [page, pdfProcessing] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../lib/pdf-processing.mjs", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(
+    pdfProcessing,
+    /PDF_SUPPORTED_SCALE_DENOMINATORS = Object\.freeze\(\[250, 400\]\)/,
+  );
+  assert.match(pdfProcessing, /PDF_DESIRED_RESOLUTION = 0\.05/);
+  assert.match(pdfProcessing, /PDF_MAX_PIXELS = 25_000_000/);
+  assert.match(pdfProcessing, /PDF_MAX_DIMENSION = 6_500/);
+  assert.match(
+    pdfProcessing,
+    /\(\(scaleDenominator \* 0\.0254\) \/ resolution\)/,
+  );
+  assert.match(pdfProcessing, /throw new PdfRenderLimitError\(/);
+
+  assert.match(page, /PDF_SUPPORTED_SCALE_DENOMINATORS\.map/);
+  assert.match(page, /calculatePdfRenderPlan\(/);
+  assert.match(page, /scaleDenominator: requestedScaleDenominator/);
+  assert.match(page, /resolution: PDF_DESIRED_RESOLUTION/);
+  assert.match(page, /scaleSelectionMatchesRaster/);
+  assert.match(page, /confirmedScaleRevision === imageMeta\.revision/);
+  assert.match(page, /I checked the title block and confirm this PDF is 1:/);
+  assert.equal(calculatePdfRenderDpi(250, 0.05), 127);
+  assert.equal(calculatePdfRenderDpi(400, 0.05), 203.2);
+  assert.match(
+    page,
+    /PDF maps are locked to the required 0\.05 m\/pixel; the selected printed scale controls DPI/,
+  );
+});
+
+test("invalidates stale review and download state on export-relevant changes", async () => {
+  const page = await readFile(
+    new URL("../app/page.tsx", import.meta.url),
+    "utf8",
+  );
+
+  const updateSetting = sourceSection(
+    page,
+    "const updateSetting =",
+    "const handleCleanupResult =",
+  );
+  const cleanupResult = sourceSection(
+    page,
+    "const handleCleanupResult =",
+    "const handleCalibratedResolution =",
+  );
+  const loadPdf = sourceSection(page, "const loadPdf =", "const loadImage =");
+  const loadImage = sourceSection(page, "const loadImage =", "const loadFile =");
+  const selectScale = sourceSection(
+    page,
+    "const selectPrintedScale =",
+    "const handleFileInput =",
+  );
+
+  for (const section of [updateSetting, cleanupResult, loadPdf, loadImage, selectScale]) {
+    assert.match(section, /invalidateMapReview\(\)/);
+    assert.match(section, /releaseGeneratedFiles\(\)/);
+  }
+
+  assert.match(page, /mapRevisionRef\.current \+= 1/);
+  assert.match(page, /setConfirmedMapRevision\(null\)/);
+  assert.match(page, /URL\.revokeObjectURL\(files\.pgmUrl\)/);
+  assert.match(page, /URL\.revokeObjectURL\(files\.yamlUrl\)/);
+  assert.match(page, /requestedRevision !== mapRevisionRef\.current/);
+  assert.match(page, /processedMapRef\.current !== processedMap/);
+  assert.match(page, /disabled=\{!reviewReadyForExport\}/);
+});
+
+test("converts a top-left source crop into a yaw-aware ROS origin", async () => {
+  const page = await readFile(
+    new URL("../app/page.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(
+    page,
+    /finalSnapshot\.crop\.left,\s*imageMeta\.height - finalSnapshot\.crop\.bottom,\s*resolution/s,
+  );
+  assert.match(
+    page,
+    /origin: \[\$\{yamlNumber\(adjustedOrigin\.x\)\}, \$\{yamlNumber\(adjustedOrigin\.y\)\}/,
+  );
+
+  const sourceHeight = 80;
+  const crop = { left: 10, top: 5, right: 90, bottom: 60 };
+  const bottomPixels = sourceHeight - crop.bottom;
+  assert.deepEqual(
+    adjustOriginForCrop(1, 2, 0, crop.left, bottomPixels, 0.05),
+    { x: 1.5, y: 3 },
+  );
+
+  const rotated = adjustOriginForCrop(
+    1,
+    2,
+    Math.PI / 2,
+    crop.left,
+    bottomPixels,
+    0.05,
+  );
+  assert.ok(Math.abs(rotated.x) < 1e-12);
+  assert.ok(Math.abs(rotated.y - 2.5) < 1e-12);
+
+  // Removing pixels only from the source top does not move the ROS lower-left.
+  assert.deepEqual(adjustOriginForCrop(1, 2, 0, 0, 80 - 80, 0.05), {
+    x: 1,
+    y: 2,
+  });
 });
 
 test("includes reversible shape editing and large-map viewport controls", async () => {
@@ -154,17 +301,4 @@ test("includes explicit validation for missing files and invalid resolution", as
   assert.match(page, /freeThreshold >= occupiedThreshold/);
   assert.match(page, /Choose a PDF, PNG, JPG, or JPEG floor plan\./);
   assert.match(page, /White cutoff must be a whole number from 1 to 255\./);
-});
-
-test("binarizes pixels into black walls and white free space", () => {
-  assert.deepEqual(
-    [...binarizePixels(Uint8Array.of(0, 127, 249, 250, 254, 255), 250)],
-    [0, 0, 0, 255, 255, 255],
-  );
-  assert.deepEqual(
-    [...binarizePixels(Uint8Array.of(254, 255), 255)],
-    [0, 255],
-  );
-  assert.throws(() => binarizePixels(Uint8Array.of(255), 0), /1 to 255/);
-  assert.throws(() => binarizePixels(Uint8Array.of(255), 250.5), /1 to 255/);
 });

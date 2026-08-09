@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  PDF_DEFAULT_SCALE_DENOMINATOR,
+  PDF_DESIRED_RESOLUTION,
   PDF_MAX_DIMENSION,
   PDF_MAX_PIXELS,
+  PDF_SUPPORTED_SCALE_DENOMINATORS,
   PDF_TARGET_DPI,
+  PdfRenderLimitError,
+  calculatePdfRenderDpi,
   calculatePdfRenderPlan,
   isPdfFile,
   isSupportedMapFile,
@@ -29,28 +34,69 @@ test("recognizes PDFs and preserves supported image formats", () => {
   );
 });
 
-test("renders the supplied rotated building sheet at the 150 DPI default", () => {
+test("derives render DPI from supported architectural scales", () => {
+  assert.deepEqual(PDF_SUPPORTED_SCALE_DENOMINATORS, [250, 400]);
+  assert.equal(PDF_DEFAULT_SCALE_DENOMINATOR, 250);
+  assert.equal(PDF_DESIRED_RESOLUTION, 0.05);
+  assert.equal(calculatePdfRenderDpi(250), 127);
+  assert.equal(calculatePdfRenderDpi(400), 203.2);
+  assert.equal(calculatePdfRenderDpi(250, 0.025), 254);
+  assert.equal(PDF_TARGET_DPI, 127);
+
+  assert.throws(() => calculatePdfRenderDpi(300), /one of: 250, 400/i);
+  assert.throws(() => calculatePdfRenderDpi(250, 0), /positive number/i);
+});
+
+test("renders a 29 × 17.5 inch 1:250 sheet at 0.05 metres per pixel", () => {
   const plan = calculatePdfRenderPlan(2088, 1260);
-  assert.equal(PDF_TARGET_DPI, 150);
-  assert.equal(plan.width, 4350);
-  assert.equal(plan.height, 2625);
-  assert.equal(Math.round(plan.dpi), 150);
+
+  // Output dimensions use nearest-pixel rounding: 29 × 127 = 3683 and
+  // 17.5 × 127 = 2222.5, which rounds to 2223.
+  assert.equal(plan.width, 3683);
+  assert.equal(plan.height, 2223);
+  assert.equal(plan.dpi, 127);
   assert.equal(plan.wasLimited, false);
 });
 
-test("caps unusually large PDF pages without exceeding memory limits", () => {
-  const plan = calculatePdfRenderPlan(20_000, 12_000);
+test("renders the required 1:400 large sheet without silently coarsening", () => {
+  const plan = calculatePdfRenderPlan(2088, 1260, {
+    scaleDenominator: 400,
+  });
+
+  assert.ok(PDF_MAX_PIXELS >= 25_000_000);
+  assert.equal(plan.width, 5893);
+  assert.equal(plan.height, 3556);
+  assert.equal(plan.dpi, 203.2);
+  assert.equal(plan.scale, 203.2 / 72);
+  assert.equal(plan.wasLimited, false);
   assert.ok(plan.width <= PDF_MAX_DIMENSION);
   assert.ok(plan.height <= PDF_MAX_DIMENSION);
   assert.ok(plan.width * plan.height <= PDF_MAX_PIXELS);
-  assert.equal(plan.wasLimited, true);
+});
 
-  const roundingBoundary = calculatePdfRenderPlan(3, 3, {
-    targetDpi: 72,
-    maxPixels: 8,
-    maxDimension: 100,
-  });
-  assert.ok(roundingBoundary.width * roundingBoundary.height <= 8);
+test("throws an explicit render-limit error instead of silently coarsening", () => {
+  assert.throws(
+    () => calculatePdfRenderPlan(20_000, 12_000),
+    (error) => {
+      assert.ok(error instanceof PdfRenderLimitError);
+      assert.equal(error.name, "PdfRenderLimitError");
+      assert.ok(error.width > PDF_MAX_DIMENSION);
+      assert.ok(error.pixelCount > PDF_MAX_PIXELS);
+      assert.match(error.message, /required.*render/i);
+      assert.match(error.message, /exceeds the browser limit/i);
+      return true;
+    },
+  );
+
+  assert.throws(
+    () =>
+      calculatePdfRenderPlan(3, 3, {
+        targetDpi: 72,
+        maxPixels: 8,
+        maxDimension: 100,
+      }),
+    PdfRenderLimitError,
+  );
 });
 
 test("rejects invalid PDF render dimensions", () => {
@@ -74,6 +120,12 @@ test("maps PDF.js failures to clear user-facing messages", () => {
   assert.match(
     pdfErrorMessage({ name: "FormatError" }),
     /could not be read/i,
+  );
+  assert.match(
+    pdfErrorMessage(
+      new PdfRenderLimitError(7000, 5000, 203.2, 25_000_000, 6500),
+    ),
+    /exceeds the browser limit/i,
   );
   assert.match(pdfErrorMessage(new Error("unknown")), /could not be rendered/i);
 

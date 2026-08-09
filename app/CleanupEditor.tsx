@@ -53,6 +53,7 @@ type CleanupEditorProps = {
   height: number;
   whiteCutoff: number;
   currentResolution: number;
+  resolutionLocked?: boolean;
   onResultChange: (result: CleanupResult) => void;
   onResolutionChange: (resolution: number) => void;
 };
@@ -173,6 +174,7 @@ export default function CleanupEditor({
   height,
   whiteCutoff,
   currentResolution,
+  resolutionLocked = false,
   onResultChange,
   onResolutionChange,
 }: CleanupEditorProps) {
@@ -1520,6 +1522,12 @@ export default function CleanupEditor({
             aria-pressed={tool === "calibration"}
             className={tool === "calibration" ? "cleanup-tool-active" : ""}
             onClick={() => setTool("calibration")}
+            disabled={resolutionLocked}
+            title={
+              resolutionLocked
+                ? "PDF resolution is determined by the confirmed printed scale."
+                : undefined
+            }
           >
             Scale endpoints
           </button>
@@ -1650,45 +1658,57 @@ export default function CleanupEditor({
           </div>
         )}
 
-        <div className="cleanup-calibration-controls">
-          <div>
-            <strong>Scale calibration</strong>
-            <span>
-              Current: {Number.isFinite(currentResolution)
-                ? currentResolution.toPrecision(6)
-                : "—"}{" "}
-              m/pixel
-              {calibrationPixelDistance !== null &&
-                ` · Selected: ${calibrationPixelDistance.toFixed(1)} px`}
-            </span>
+        {resolutionLocked ? (
+          <div className="cleanup-calibration-controls cleanup-calibration-locked">
+            <div>
+              <strong>PDF scale controls resolution</strong>
+              <span>
+                Current: {currentResolution.toPrecision(6)} m/pixel. Change and
+                confirm the printed 1:250 or 1:400 scale above to rerender.
+              </span>
+            </div>
           </div>
-          <label className="cleanup-field">
-            <span>Known distance (m)</span>
-            <input
-              type="number"
-              min="0.000001"
-              step="any"
-              value={calibrationDistance}
-              onChange={(event) => setCalibrationDistance(event.target.value)}
-            />
-          </label>
-          <button
-            type="button"
-            className="cleanup-primary"
-            onClick={applyCalibration}
-            disabled={calibrationPoints.length !== 2}
-          >
-            Apply resolution
-          </button>
-          <button
-            type="button"
-            className="cleanup-secondary"
-            onClick={() => setCalibrationPoints([])}
-            disabled={calibrationPoints.length === 0}
-          >
-            Clear points
-          </button>
-        </div>
+        ) : (
+          <div className="cleanup-calibration-controls">
+            <div>
+              <strong>Scale calibration</strong>
+              <span>
+                Current: {Number.isFinite(currentResolution)
+                  ? currentResolution.toPrecision(6)
+                  : "—"}{" "}
+                m/pixel
+                {calibrationPixelDistance !== null &&
+                  ` · Selected: ${calibrationPixelDistance.toFixed(1)} px`}
+              </span>
+            </div>
+            <label className="cleanup-field">
+              <span>Known distance (m)</span>
+              <input
+                type="number"
+                min="0.000001"
+                step="any"
+                value={calibrationDistance}
+                onChange={(event) => setCalibrationDistance(event.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="cleanup-primary"
+              onClick={applyCalibration}
+              disabled={calibrationPoints.length !== 2}
+            >
+              Apply resolution
+            </button>
+            <button
+              type="button"
+              className="cleanup-secondary"
+              onClick={() => setCalibrationPoints([])}
+              disabled={calibrationPoints.length === 0}
+            >
+              Clear points
+            </button>
+          </div>
+        )}
       </div>
 
       <p className="cleanup-status" role="status" aria-live="polite">

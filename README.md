@@ -3,20 +3,28 @@
 MapForge is a single-page browser application that turns a PDF, PNG, or JPEG
 floor plan into a reviewed ROS 2 map pair:
 
-- a binary black-and-white `P5` PGM occupancy image;
+- a trinary `P5` PGM occupancy image (`0` black/occupied, `127`
+  gray/unknown, and `255` white/free);
 - a YAML configuration file for `nav2_map_server`.
 
 All processing happens locally in the browser. Files are not uploaded to a
 server. PDF uploads are decoded with PDF.js, respect the PDF page rotation, and
-render the selected page at up to 150 DPI. Very large sheets are reduced to a
-safe pixel limit before they enter the same grayscale workflow as images. The
-displayed DPI is raster quality, not ROS map scale; metres per pixel must still
-be calibrated from a known distance.
+render the selected page at the DPI required for a `0.05 m/pixel` map. Choose
+the printed title-block scale before confirming it: `1:250` renders at
+`127 DPI`, while `1:400` renders at `203.2 DPI`. A required render over 25 million
+pixels or 6,500 pixels on either side is rejected with an explanation; MapForge
+does not silently lower the DPI and produce a map with the wrong scale.
 
 For multi-page PDFs, previous and next controls select the page to process.
 Changing pages resets crop, cleanup, brush, reachability, and calibration state.
 PDF support is page rasterization, not semantic wall recognition or OCR; every
 rendered page must still be reviewed before it becomes a navigation map.
+
+PDF resolution is locked to `0.05 m/pixel` because the selected printed scale
+determines its render DPI. PNG and JPEG inputs instead use two known points for
+resolution calibration. ROS export is deliberately locked to `mode: trinary`,
+`negate: 0`, `occupied_thresh: 0.65`, and `free_thresh: 0.25` so gray value
+`127` remains unknown in `nav2_map_server`.
 
 The hybrid cleanup workflow keeps the source image immutable and lets the user:
 
@@ -31,6 +39,22 @@ The hybrid cleanup workflow keeps the source image immutable and lets the user:
 Suggestions are never exported until the user applies them. Automatic cleanup
 is intentionally conservative because a flattened raster can make walls,
 dimensions, door arcs, and grid lines look identical.
+
+## Scale and final-map review
+
+Export has two explicit revision gates:
+
+1. Confirm that the successfully rendered PDF raster matches its `1:250` or
+   `1:400` title block, or confirm a raster image against a known distance.
+2. Prepare the final occupancy preview. Border-connected white page exterior
+   becomes gray/unknown; enclosed white space remains free and black walls stay
+   occupied. Confirm the preview only after checking all three classes.
+
+The downloaded PGM uses the exact full-resolution trinary snapshot shown at the
+second gate; export never falls back to the raw upload or an unreviewed cleanup
+buffer. Changing the source, PDF page or scale, crop, cleanup pixels, threshold,
+resolution, origin, or ROS output setting clears the affected confirmations and
+removes any previous downloads. View-only pan and zoom do not change the map.
 
 ## Cleanup editor controls
 
@@ -83,9 +107,12 @@ npm run build
 npm test
 ```
 
-Crop values are measured from the source image edges. The YAML origin entered
-in the form describes the cropped output map's lower-left corner; cropping does
-not automatically preserve an older source-image world frame.
+Crop bounds use source-image coordinates whose origin is at the top left. The
+origin entered in the form is the uncropped source map's lower-left pose. On
+export, MapForge converts the crop to ROS's lower-left convention: the removed
+left pixels and `source height - crop bottom` pixels are multiplied by the map
+resolution, rotated by the configured yaw, and added to X/Y. The form values
+remain unchanged, so generating twice cannot apply the crop offset twice.
 
 The connectivity overlay is a topology check, not a robot-footprint or costmap
 simulation. Before using an exported map on a robot, load the PGM/YAML pair with

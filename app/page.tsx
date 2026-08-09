@@ -14,19 +14,30 @@ import type {
   RenderTask,
 } from "pdfjs-dist";
 import CleanupEditor from "./CleanupEditor";
-import { binarizePixels } from "../lib/map-processing.mjs";
 import {
+  PDF_DEFAULT_SCALE_DENOMINATOR,
+  PDF_DESIRED_RESOLUTION,
+  PDF_SUPPORTED_SCALE_DENOMINATORS,
+  calculatePdfRenderDpi,
   calculatePdfRenderPlan,
   isPdfFile,
   isSupportedMapFile,
   pdfErrorMessage,
 } from "../lib/pdf-processing.mjs";
+import { adjustOriginForCrop } from "../lib/preprocessing.mjs";
+import {
+  TRINARY_FREE,
+  TRINARY_OCCUPIED,
+  TRINARY_UNKNOWN,
+  classifyExteriorUnknown,
+} from "../lib/trinary-occupancy.mjs";
 
 type ImageMeta = {
   width: number;
   height: number;
   size: number;
   name: string;
+  revision: number;
 };
 
 type GeneratedFiles = {
@@ -56,6 +67,16 @@ type PdfMeta = {
   pageNumber: number;
   dpi: number;
   wasLimited: boolean;
+  scaleDenominator: number;
+  resolution: number;
+};
+
+type FinalMap = ProcessedMap & {
+  revision: number;
+  previewUrl: string;
+  occupiedCount: number;
+  unknownCount: number;
+  freeCount: number;
 };
 
 type PdfSource = {
@@ -78,6 +99,7 @@ const DEFAULTS = {
 
 const MAX_IMAGE_FILE_SIZE = 25 * 1024 * 1024;
 const MAX_PDF_FILE_SIZE = 50 * 1024 * 1024;
+const MAX_PREVIEW_PIXELS = 2_000_000;
 
 function cleanBaseName(value: string) {
   return value
@@ -147,6 +169,62 @@ function canvasPreviewUrl(canvas: HTMLCanvasElement) {
   });
 }
 
+function previewDimensions(width: number, height: number) {
+  const scale = Math.min(1, Math.sqrt(MAX_PREVIEW_PIXELS / (width * height)));
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+function pixelPreviewUrl(
+  pixels: Uint8Array,
+  width: number,
+  height: number,
+  transform: (value: number) => number = (value) => value,
+) {
+  const target = previewDimensions(width, height);
+  const canvas = document.createElement("canvas");
+  canvas.width = target.width;
+  canvas.height = target.height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("PreviewUnavailable");
+
+  const imageData = context.createImageData(target.width, target.height);
+  for (let y = 0; y < target.height; y += 1) {
+    const sourceY = Math.min(
+      height - 1,
+      Math.floor(((y + 0.5) * height) / target.height),
+    );
+    for (let x = 0; x < target.width; x += 1) {
+      const sourceX = Math.min(
+        width - 1,
+        Math.floor(((x + 0.5) * width) / target.width),
+      );
+      const value = transform(pixels[sourceY * width + sourceX]);
+      const targetIndex = (y * target.width + x) * 4;
+      imageData.data[targetIndex] = value;
+      imageData.data[targetIndex + 1] = value;
+      imageData.data[targetIndex + 2] = value;
+      imageData.data[targetIndex + 3] = 255;
+    }
+  }
+  context.putImageData(imageData, 0, 0);
+  return canvas.toDataURL("image/png");
+}
+
+function countTrinaryPixels(pixels: Uint8Array) {
+  let occupiedCount = 0;
+  let unknownCount = 0;
+  let freeCount = 0;
+  for (const value of pixels) {
+    if (value === TRINARY_OCCUPIED) occupiedCount += 1;
+    else if (value === TRINARY_UNKNOWN) unknownCount += 1;
+    else if (value === TRINARY_FREE) freeCount += 1;
+  }
+  return { occupiedCount, unknownCount, freeCount };
+}
+
 export default function Home() {
   const [settings, setSettings] = useState(DEFAULTS);
   const [previewUrl, setPreviewUrl] = useState("");
@@ -161,6 +239,17 @@ export default function Home() {
     "pixels"
   > | null>(null);
   const [pdfMeta, setPdfMeta] = useState<PdfMeta | null>(null);
+  const [scaleDenominator, setScaleDenominator] = useState<number>(
+    PDF_DEFAULT_SCALE_DENOMINATOR,
+  );
+  const [confirmedScaleRevision, setConfirmedScaleRevision] = useState<
+    number | null
+  >(null);
+  const [confirmedMapRevision, setConfirmedMapRevision] = useState<
+    number | null
+  >(null);
+  const [finalMap, setFinalMap] = useState<FinalMap | null>(null);
+  const [isPreparingFinalMap, setIsPreparingFinalMap] = useState(false);
   const [isLoadingFile, setIsLoadingFile] = useState(false);
   const [uploadRevision, setUploadRevision] = useState(0);
   const [generated, setGenerated] = useState<GeneratedFiles | null>(null);
@@ -173,12 +262,16 @@ export default function Home() {
   const processedMapRef = useRef<ProcessedMap | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const generatedRef = useRef<GeneratedFiles | null>(null);
+  const finalMapRef = useRef<FinalMap | null>(null);
   const pdfDocumentRef = useRef<PDFDocumentProxy | null>(null);
   const pdfLoadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
   const pdfRenderTaskRef = useRef<RenderTask | null>(null);
   const pdfSourceRef = useRef<PdfSource | null>(null);
+  const scaleDenominatorRef = useRef(PDF_DEFAULT_SCALE_DENOMINATOR);
   const sourceRevisionRef = useRef(0);
   const renderRevisionRef = useRef(0);
+  const rasterRevisionRef = useRef(0);
+  const mapRevisionRef = useRef(0);
 
   const releaseGeneratedFiles = useCallback(() => {
     const files = generatedRef.current;
@@ -189,6 +282,17 @@ export default function Home() {
     generatedRef.current = null;
     setGenerated(null);
   }, []);
+
+  const releaseFinalMap = useCallback(() => {
+    finalMapRef.current = null;
+    setFinalMap(null);
+    setConfirmedMapRevision(null);
+  }, []);
+
+  const invalidateMapReview = useCallback(() => {
+    mapRevisionRef.current += 1;
+    releaseFinalMap();
+  }, [releaseFinalMap]);
 
   const disposePdfDocument = useCallback(() => {
     renderRevisionRef.current += 1;
@@ -251,25 +355,14 @@ export default function Home() {
     }
 
     const timer = window.setTimeout(() => {
-      const occupancyPixels = binarizePixels(grayscalePixels, whiteCutoff);
-      const canvas = document.createElement("canvas");
-      canvas.width = imageMeta.width;
-      canvas.height = imageMeta.height;
-      const context = canvas.getContext("2d");
-
-      if (!context) return;
-
-      const imageData = context.createImageData(canvas.width, canvas.height);
-      for (let source = 0, target = 0; target < occupancyPixels.length; source += 4, target += 1) {
-        const occupancy = occupancyPixels[target];
-        imageData.data[source] = occupancy;
-        imageData.data[source + 1] = occupancy;
-        imageData.data[source + 2] = occupancy;
-        imageData.data[source + 3] = 255;
-      }
-
-      context.putImageData(imageData, 0, 0);
-      setOccupancyPreview(canvas.toDataURL("image/png"));
+      setOccupancyPreview(
+        pixelPreviewUrl(
+          grayscalePixels,
+          imageMeta.width,
+          imageMeta.height,
+          (value) => (value >= whiteCutoff ? 255 : 0),
+        ),
+      );
     }, 150);
 
     return () => window.clearTimeout(timer);
@@ -281,12 +374,17 @@ export default function Home() {
       processedMapRef.current = null;
       setProcessedMeta(null);
     }
+    if (key === "resolution") {
+      setConfirmedScaleRevision(null);
+    }
+    invalidateMapReview();
     releaseGeneratedFiles();
     setMessage(null);
   };
 
   const handleCleanupResult = useCallback(
     (result: ProcessedMap) => {
+      invalidateMapReview();
       processedMapRef.current = result;
       setProcessedMeta({
         width: result.width,
@@ -296,19 +394,28 @@ export default function Home() {
       releaseGeneratedFiles();
       setMessage(null);
     },
-    [releaseGeneratedFiles],
+    [invalidateMapReview, releaseGeneratedFiles],
   );
 
   const handleCalibratedResolution = useCallback(
     (resolution: number) => {
+      if (pdfDocumentRef.current) {
+        setMessage({
+          type: "error",
+          text: "PDF resolution is fixed at 0.05 m/pixel. Choose the printed 1:250 or 1:400 scale instead.",
+        });
+        return;
+      }
       setSettings((current) => ({
         ...current,
         resolution: String(Number(resolution.toPrecision(12))),
       }));
+      setConfirmedScaleRevision(null);
+      invalidateMapReview();
       releaseGeneratedFiles();
       setMessage(null);
     },
-    [releaseGeneratedFiles],
+    [invalidateMapReview, releaseGeneratedFiles],
   );
 
   const commitRaster = useCallback(
@@ -335,6 +442,9 @@ export default function Home() {
       }
 
       releaseGeneratedFiles();
+      invalidateMapReview();
+      setConfirmedScaleRevision(null);
+      const rasterRevision = ++rasterRevisionRef.current;
       grayscalePixelsRef.current = grayscalePixels;
       processedMapRef.current = null;
       setProcessedMeta(null);
@@ -348,6 +458,7 @@ export default function Home() {
         height,
         size: source.size,
         name: source.name,
+        revision: rasterRevision,
       });
 
       const pageSuffix =
@@ -365,7 +476,7 @@ export default function Home() {
       }));
       return true;
     },
-    [releaseGeneratedFiles],
+    [invalidateMapReview, releaseGeneratedFiles],
   );
 
   const renderPdfPage = useCallback(
@@ -374,6 +485,7 @@ export default function Home() {
       pageNumber: number,
       source: PdfSource,
       sourceRevision: number,
+      requestedScaleDenominator: number,
     ) => {
       if (
         !Number.isInteger(pageNumber) ||
@@ -392,6 +504,8 @@ export default function Home() {
       }
       pdfRenderTaskRef.current = null;
       releaseGeneratedFiles();
+      setConfirmedScaleRevision(null);
+      invalidateMapReview();
       setMessage(null);
       setOccupancyPreview("");
       setIsLoadingFile(true);
@@ -413,6 +527,10 @@ export default function Home() {
         const renderPlan = calculatePdfRenderPlan(
           viewportAt72Dpi.width,
           viewportAt72Dpi.height,
+          {
+            scaleDenominator: requestedScaleDenominator,
+            resolution: PDF_DESIRED_RESOLUTION,
+          },
         );
         const viewport = page.getViewport({ scale: renderPlan.scale });
         const canvas = document.createElement("canvas");
@@ -448,6 +566,8 @@ export default function Home() {
           pageNumber,
           dpi: renderPlan.dpi,
           wasLimited: renderPlan.wasLimited,
+          scaleDenominator: requestedScaleDenominator,
+          resolution: PDF_DESIRED_RESOLUTION,
         };
         const committed = commitRaster({
           grayscalePixels,
@@ -461,10 +581,12 @@ export default function Home() {
 
         if (committed) {
           previewObjectUrl = "";
-          const dpiLabel = Math.round(renderPlan.dpi);
+          const dpiLabel = renderPlan.dpi.toLocaleString("en-US", {
+            maximumFractionDigits: 3,
+          });
           setMessage({
             type: "success",
-            text: `PDF page ${pageNumber} of ${pdfDocument.numPages} rendered locally at ${dpiLabel} DPI${renderPlan.wasLimited ? " (limited for browser memory)" : ""}. This is render quality, not map scale; calibrate before conversion.`,
+            text: `PDF page ${pageNumber} of ${pdfDocument.numPages} rendered locally at ${dpiLabel} DPI for 1:${requestedScaleDenominator} and 0.05 m/pixel. Confirm the printed scale before export.`,
           });
         }
       } catch (error) {
@@ -490,13 +612,21 @@ export default function Home() {
         }
       }
     },
-    [commitRaster, releaseGeneratedFiles],
+    [commitRaster, invalidateMapReview, releaseGeneratedFiles],
   );
 
   const loadPdf = async (file: File) => {
     const sourceRevision = ++sourceRevisionRef.current;
     disposePdfDocument();
     releaseGeneratedFiles();
+    setConfirmedScaleRevision(null);
+    invalidateMapReview();
+    grayscalePixelsRef.current = null;
+    processedMapRef.current = null;
+    setImageMeta(null);
+    setEditorPixels(null);
+    setProcessedMeta(null);
+    setPreviewUrl("");
     setPdfMeta(null);
     setMessage(null);
     setOccupancyPreview("");
@@ -533,7 +663,13 @@ export default function Home() {
 
       pdfDocumentRef.current = pdfDocument;
       pdfSourceRef.current = source;
-      await renderPdfPage(pdfDocument, 1, source, sourceRevision);
+      await renderPdfPage(
+        pdfDocument,
+        1,
+        source,
+        sourceRevision,
+        scaleDenominatorRef.current,
+      );
     } catch (error) {
       const errorText = pdfErrorMessage(error);
       if (sourceRevision === sourceRevisionRef.current) {
@@ -554,6 +690,14 @@ export default function Home() {
     const sourceRevision = ++sourceRevisionRef.current;
     disposePdfDocument();
     releaseGeneratedFiles();
+    setConfirmedScaleRevision(null);
+    invalidateMapReview();
+    grayscalePixelsRef.current = null;
+    processedMapRef.current = null;
+    setImageMeta(null);
+    setEditorPixels(null);
+    setProcessedMeta(null);
+    setPreviewUrl("");
     setPdfMeta(null);
     setMessage(null);
     setOccupancyPreview("");
@@ -651,11 +795,35 @@ export default function Home() {
     const pdfDocument = pdfDocumentRef.current;
     const source = pdfSourceRef.current;
     if (!pdfDocument || !source) return;
+    setConfirmedScaleRevision(null);
     void renderPdfPage(
       pdfDocument,
       pageNumber,
       source,
       sourceRevisionRef.current,
+      scaleDenominatorRef.current,
+    );
+  };
+
+  const selectPrintedScale = (value: string) => {
+    const nextScale = Number(value);
+    if (!PDF_SUPPORTED_SCALE_DENOMINATORS.includes(nextScale)) return;
+    scaleDenominatorRef.current = nextScale;
+    setScaleDenominator(nextScale);
+    setConfirmedScaleRevision(null);
+    releaseGeneratedFiles();
+    invalidateMapReview();
+    setMessage(null);
+
+    const pdfDocument = pdfDocumentRef.current;
+    const source = pdfSourceRef.current;
+    if (!pdfDocument || !source) return;
+    void renderPdfPage(
+      pdfDocument,
+      pdfMeta?.pageNumber ?? 1,
+      source,
+      sourceRevisionRef.current,
+      nextScale,
     );
   };
 
@@ -670,6 +838,80 @@ export default function Home() {
     setIsDragging(false);
     const file = event.dataTransfer.files?.[0];
     if (file) loadFile(file);
+  };
+
+  const prepareFinalMap = async () => {
+    if (!imageMeta || confirmedScaleRevision !== imageMeta.revision) {
+      setMessage({
+        type: "error",
+        text: pdfMeta
+          ? "Confirm the selected printed PDF scale before preparing the final map."
+          : "Confirm the calibrated image resolution before preparing the final map.",
+      });
+      return;
+    }
+    const processedMap = processedMapRef.current;
+    if (!processedMap) {
+      setMessage({
+        type: "error",
+        text: "Finish loading the cleanup editor before preparing the final map.",
+      });
+      return;
+    }
+
+    const requestedRevision = mapRevisionRef.current;
+    releaseFinalMap();
+    releaseGeneratedFiles();
+    setIsPreparingFinalMap(true);
+    setMessage(null);
+    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
+
+    try {
+      const pixels = classifyExteriorUnknown(
+        processedMap.pixels,
+        processedMap.width,
+        processedMap.height,
+      );
+      const previewUrl = pixelPreviewUrl(
+        pixels,
+        processedMap.width,
+        processedMap.height,
+      );
+      if (
+        requestedRevision !== mapRevisionRef.current ||
+        processedMapRef.current !== processedMap
+      ) {
+        return;
+      }
+
+      const counts = countTrinaryPixels(pixels);
+      const snapshot: FinalMap = {
+        pixels,
+        width: processedMap.width,
+        height: processedMap.height,
+        crop: processedMap.crop,
+        revision: requestedRevision,
+        previewUrl,
+        ...counts,
+      };
+      finalMapRef.current = snapshot;
+      setFinalMap(snapshot);
+      setConfirmedMapRevision(null);
+      setMessage({
+        type: "success",
+        text: "Final black, gray, and white preview is ready. Review it before enabling export.",
+      });
+    } catch (error) {
+      setMessage({
+        type: "error",
+        text:
+          error instanceof Error
+            ? error.message
+            : "The final occupancy map could not be prepared.",
+      });
+    } finally {
+      setIsPreparingFinalMap(false);
+    }
   };
 
   const generateFiles = () => {
@@ -691,12 +933,35 @@ export default function Home() {
       return;
     }
 
+    if (confirmedScaleRevision !== imageMeta.revision) {
+      setMessage({
+        type: "error",
+        text: pdfMeta
+          ? "Confirm that the selected printed PDF scale matches the title block."
+          : "Confirm that the current image resolution matches a known distance.",
+      });
+      return;
+    }
+
+    const finalSnapshot = finalMapRef.current;
+    if (
+      !finalSnapshot ||
+      finalSnapshot.revision !== mapRevisionRef.current ||
+      confirmedMapRevision !== finalSnapshot.revision
+    ) {
+      setMessage({
+        type: "error",
+        text: "Prepare and confirm the current final occupancy preview before export.",
+      });
+      return;
+    }
+
     const resolution = Number(settings.resolution);
     const originX = Number(settings.originX);
     const originY = Number(settings.originY);
     const originYaw = Number(settings.originYaw);
-    const occupiedThreshold = Number(settings.occupiedThreshold);
-    const freeThreshold = Number(settings.freeThreshold);
+    const occupiedThreshold = Number(DEFAULTS.occupiedThreshold);
+    const freeThreshold = Number(DEFAULTS.freeThreshold);
     const whiteCutoff = Number(settings.whiteCutoff);
     const baseName = cleanBaseName(settings.baseName);
 
@@ -754,12 +1019,17 @@ export default function Home() {
 
     const pgmName = `${baseName}.pgm`;
     const yamlName = `${baseName}.yaml`;
-    const processedMap = processedMapRef.current;
-    const outputPixels =
-      processedMap?.pixels ??
-      binarizePixels(grayscalePixelsRef.current, whiteCutoff);
-    const outputWidth = processedMap?.width ?? imageMeta.width;
-    const outputHeight = processedMap?.height ?? imageMeta.height;
+    const outputPixels = finalSnapshot.pixels;
+    const outputWidth = finalSnapshot.width;
+    const outputHeight = finalSnapshot.height;
+    const adjustedOrigin = adjustOriginForCrop(
+      originX,
+      originY,
+      originYaw,
+      finalSnapshot.crop.left,
+      imageMeta.height - finalSnapshot.crop.bottom,
+      resolution,
+    );
     const header = new TextEncoder().encode(
       `P5\n# Generated by MapForge ROS\n${outputWidth} ${outputHeight}\n255\n`,
     );
@@ -772,10 +1042,10 @@ export default function Home() {
     });
     const yamlText = [
       `image: ${pgmName}`,
-      `mode: ${settings.mode}`,
+      "mode: trinary",
       `resolution: ${yamlNumber(resolution)}`,
-      `origin: [${yamlNumber(originX)}, ${yamlNumber(originY)}, ${yamlNumber(originYaw)}]`,
-      `negate: ${settings.negate}`,
+      `origin: [${yamlNumber(adjustedOrigin.x)}, ${yamlNumber(adjustedOrigin.y)}, ${yamlNumber(originYaw)}]`,
+      "negate: 0",
       `occupied_thresh: ${yamlNumber(occupiedThreshold)}`,
       `free_thresh: ${yamlNumber(freeThreshold)}`,
       "",
@@ -812,6 +1082,44 @@ export default function Home() {
     mapHeight !== null && Number.isFinite(resolutionNumber) && resolutionNumber > 0
       ? mapHeight * resolutionNumber
       : null;
+  const selectedRenderDpi = calculatePdfRenderDpi(
+    scaleDenominator,
+    PDF_DESIRED_RESOLUTION,
+  );
+  const scaleSelectionMatchesRaster = Boolean(
+    imageMeta &&
+      (!pdfMeta ||
+        (pdfMeta.scaleDenominator === scaleDenominator &&
+          pdfMeta.resolution === PDF_DESIRED_RESOLUTION)),
+  );
+  const scaleIsConfirmed = Boolean(
+    imageMeta &&
+      scaleSelectionMatchesRaster &&
+      confirmedScaleRevision === imageMeta.revision,
+  );
+  const mapIsConfirmed = Boolean(
+    finalMap &&
+      confirmedMapRevision === finalMap.revision,
+  );
+  const reviewReadyForExport =
+    scaleIsConfirmed && mapIsConfirmed && !isLoadingFile && !isPreparingFinalMap;
+
+  let displayedOutputOrigin: { x: number; y: number } | null = null;
+  const displayedCrop = finalMap?.crop ?? processedMeta?.crop;
+  if (imageMeta && displayedCrop) {
+    try {
+      displayedOutputOrigin = adjustOriginForCrop(
+        Number(settings.originX),
+        Number(settings.originY),
+        Number(settings.originYaw),
+        displayedCrop.left,
+        imageMeta.height - displayedCrop.bottom,
+        resolutionNumber,
+      );
+    } catch {
+      displayedOutputOrigin = null;
+    }
+  }
 
   return (
     <main className="shell">
@@ -961,12 +1269,65 @@ export default function Home() {
                     </button>
                   </div>
                   <span>
-                    {Math.round(pdfMeta.dpi)} DPI render quality
-                    {pdfMeta.wasLimited ? " · memory limited" : ""}
-                    {" · calibrate map scale separately"}
+                    {pdfMeta.dpi.toLocaleString("en-US", {
+                      maximumFractionDigits: 3,
+                    })}{" "}
+                    DPI · 0.05 m/pixel
                   </span>
                 </div>
               )}
+              <div className="scale-review-card">
+                {pdfMeta ? (
+                  <>
+                    <label className="scale-selector">
+                      <span>Printed PDF scale</span>
+                      <select
+                        value={scaleDenominator}
+                        onChange={(event) => selectPrintedScale(event.target.value)}
+                        disabled={isLoadingFile}
+                      >
+                        {PDF_SUPPORTED_SCALE_DENOMINATORS.map((denominator) => (
+                          <option key={denominator} value={denominator}>
+                            1:{denominator}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="scale-result">
+                      <span>Required render</span>
+                      <strong>{selectedRenderDpi} DPI</strong>
+                      <small>for 0.05 metres per pixel</small>
+                    </div>
+                  </>
+                ) : (
+                  <div className="scale-result">
+                    <span>Raster image resolution</span>
+                    <strong>{settings.resolution} m/pixel</strong>
+                    <small>Use two known points in the editor to calibrate it.</small>
+                  </div>
+                )}
+                <label className="review-checkbox scale-confirmation">
+                  <input
+                    type="checkbox"
+                    checked={scaleIsConfirmed}
+                    disabled={isLoadingFile || !scaleSelectionMatchesRaster}
+                    onChange={(event) => {
+                      setConfirmedScaleRevision(
+                        event.target.checked && imageMeta
+                          ? imageMeta.revision
+                          : null,
+                      );
+                      releaseGeneratedFiles();
+                      setMessage(null);
+                    }}
+                  />
+                  <span>
+                    {pdfMeta
+                      ? `I checked the title block and confirm this PDF is 1:${scaleDenominator}.`
+                      : "I checked a known distance and confirm this image resolution."}
+                  </span>
+                </label>
+              </div>
               <div className={`image-stage ${isLoadingFile ? "is-rendering" : ""}`}>
                 {/* A local object URL is safe here and preserves the source image exactly. */}
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -1029,6 +1390,7 @@ export default function Home() {
             height={imageMeta.height}
             whiteCutoff={Number(settings.whiteCutoff)}
             currentResolution={resolutionNumber}
+            resolutionLocked={Boolean(pdfMeta)}
             onResultChange={handleCleanupResult}
             onResolutionChange={handleCalibratedResolution}
           />
@@ -1045,6 +1407,8 @@ export default function Home() {
               className="text-button"
               onClick={() => {
                 setSettings(DEFAULTS);
+                setConfirmedScaleRevision(null);
+                invalidateMapReview();
                 releaseGeneratedFiles();
                 setMessage(null);
               }}
@@ -1077,6 +1441,7 @@ export default function Home() {
                   min="0.000001"
                   step="0.01"
                   value={settings.resolution}
+                  disabled={Boolean(pdfMeta)}
                   onChange={(event) =>
                     updateSetting("resolution", event.target.value)
                   }
@@ -1085,13 +1450,14 @@ export default function Home() {
                 <span>metres / pixel</span>
               </div>
               <small>
-                0.05 means each pixel represents 5 cm. Scale calibration can
-                update this value automatically.
+                {pdfMeta
+                  ? "PDF maps are locked to the required 0.05 m/pixel; the selected printed scale controls DPI."
+                  : "Use two known points in the editor to calibrate this raster image."}
               </small>
             </label>
 
             <fieldset className="field-group field-wide">
-              <legend>Map origin</legend>
+              <legend>Full-sheet map origin</legend>
               <div className="coordinate-grid">
                 <label className="field">
                   <span>X</span>
@@ -1131,8 +1497,8 @@ export default function Home() {
                 </label>
               </div>
               <p className="field-group-help">
-                Origin is the cropped output map&apos;s lower-left corner. Cropping
-                does not automatically shift these world coordinates.
+                Enter the uncropped source map&apos;s lower-left pose. Export
+                automatically shifts X and Y when left or bottom pixels are cropped.
               </p>
             </fieldset>
 
@@ -1140,6 +1506,7 @@ export default function Home() {
               <span>Map mode</span>
               <select
                 value={settings.mode}
+                disabled
                 onChange={(event) => updateSetting("mode", event.target.value)}
               >
                 <option value="trinary">trinary</option>
@@ -1152,6 +1519,7 @@ export default function Home() {
               <span>Negate</span>
               <select
                 value={settings.negate}
+                disabled
                 onChange={(event) =>
                   updateSetting("negate", event.target.value)
                 }
@@ -1191,6 +1559,7 @@ export default function Home() {
                 max="1"
                 step="0.01"
                 value={settings.occupiedThreshold}
+                disabled
                 onChange={(event) =>
                   updateSetting("occupiedThreshold", event.target.value)
                 }
@@ -1206,6 +1575,7 @@ export default function Home() {
                 max="1"
                 step="0.01"
                 value={settings.freeThreshold}
+                disabled
                 onChange={(event) =>
                   updateSetting("freeThreshold", event.target.value)
                 }
@@ -1216,11 +1586,88 @@ export default function Home() {
 
           {imageMeta && physicalWidth !== null && physicalHeight !== null && (
             <div className="computed-size">
-              <span>Calculated map size</span>
-              <strong>
-                {physicalWidth.toFixed(2)} m × {physicalHeight.toFixed(2)} m
-              </strong>
+              <div>
+                <span>Calculated map size</span>
+                <strong>
+                  {physicalWidth.toFixed(2)} m × {physicalHeight.toFixed(2)} m
+                </strong>
+              </div>
+              {displayedOutputOrigin && (
+                <div>
+                  <span>Output origin after crop</span>
+                  <strong>
+                    [{yamlNumber(displayedOutputOrigin.x)}, {yamlNumber(displayedOutputOrigin.y)}, {yamlNumber(Number(settings.originYaw))}]
+                  </strong>
+                </div>
+              )}
             </div>
+          )}
+
+          {imageMeta && (
+            <section className="final-review" aria-labelledby="final-review-title">
+              <div className="final-review-heading">
+                <div>
+                  <span className="step-number">04</span>
+                  <h3 id="final-review-title">Final navigation map</h3>
+                </div>
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => void prepareFinalMap()}
+                  disabled={
+                    isLoadingFile ||
+                    isPreparingFinalMap ||
+                    !processedMeta ||
+                    !scaleIsConfirmed
+                  }
+                >
+                  {isPreparingFinalMap ? "Preparing…" : "Prepare final preview"}
+                </button>
+              </div>
+              {!scaleIsConfirmed ? (
+                <p>Confirm the map scale above before preparing the final map.</p>
+              ) : !finalMap ? (
+                <p>
+                  This step turns border-connected exterior space gray. Crop close
+                  to the building and repair gaps in its outer wall first.
+                </p>
+              ) : (
+                <>
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={finalMap.previewUrl}
+                    alt="Final trinary occupancy preview"
+                    className="final-map-preview"
+                  />
+                  <div className="occupancy-legend" aria-label="Occupancy colors">
+                    <span><i className="occupied" />Black · occupied ({finalMap.occupiedCount.toLocaleString()})</span>
+                    <span><i className="unknown" />Gray · unknown ({finalMap.unknownCount.toLocaleString()})</span>
+                    <span><i className="free" />White · free ({finalMap.freeCount.toLocaleString()})</span>
+                  </div>
+                  <label className="review-checkbox final-confirmation">
+                    <input
+                      type="checkbox"
+                      checked={mapIsConfirmed}
+                      onChange={(event) => {
+                        setConfirmedMapRevision(
+                          event.target.checked ? finalMap.revision : null,
+                        );
+                        releaseGeneratedFiles();
+                        setMessage(null);
+                      }}
+                    />
+                    <span>
+                      I reviewed this exact preview: walls are black, safe paths are
+                      white, and exterior or uncertain space is gray.
+                    </span>
+                  </label>
+                  <small>
+                    Any crop, cleanup, threshold, scale, origin, or ROS setting
+                    change clears this confirmation.
+                  </small>
+                </>
+              )}
+            </section>
           )}
 
           {message && (
@@ -1238,9 +1685,15 @@ export default function Home() {
             type="button"
             className="primary-button"
             onClick={generateFiles}
-            disabled={isLoadingFile}
+            disabled={!reviewReadyForExport}
           >
-            <span>{isLoadingFile ? "Rendering floor plan…" : "Generate map files"}</span>
+            <span>
+              {isLoadingFile
+                ? "Rendering floor plan…"
+                : reviewReadyForExport
+                  ? "Generate reviewed map files"
+                  : "Complete both confirmations to export"}
+            </span>
             <span aria-hidden="true">→</span>
           </button>
 
@@ -1248,7 +1701,7 @@ export default function Home() {
             <div className="output-card">
               <div className="output-header">
                 <div>
-                  <span className="step-number">04</span>
+                  <span className="step-number">05</span>
                   <h3>Files ready</h3>
                 </div>
                 <span className="ready-badge">ROS pair</span>
