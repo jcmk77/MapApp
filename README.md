@@ -23,13 +23,25 @@ The hybrid cleanup workflow keeps the source image immutable and lets the user:
 - crop away borders, title blocks, and unused drawing space;
 - review conservative removal suggestions for light annotations, long thin
   drafting lines, and small isolated marks;
-- erase false obstacles or draw missing walls with reversible manual tools;
+- erase false obstacles or draw missing walls with brush, line, outline
+  rectangle, and filled rectangle tools;
 - check which white cells are connected to a selected starting point;
 - calibrate metres per pixel from two points with a known distance.
 
 Suggestions are never exported until the user applies them. Automatic cleanup
 is intentionally conservative because a flattened raster can make walls,
 dimensions, door arcs, and grid lines look identical.
+
+## Cleanup editor controls
+
+Line and rectangle edits appear on a transparent preview layer and change the
+map only when the pointer is released. Press `Escape` to cancel a pending
+shape. Use `Undo`/`Redo`, `Ctrl/Cmd+Z`, and `Ctrl/Cmd+Shift+Z` (or `Ctrl+Y`) to
+move through committed edits.
+
+Use `Pan` or hold `Space` while dragging to move around a large map. `Fit`
+frames the complete map, and `Ctrl/Cmd+wheel` zooms around the cursor so the
+point being inspected stays in place.
 
 ## Requirements covered
 

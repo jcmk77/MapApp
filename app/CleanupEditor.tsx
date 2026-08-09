@@ -1,15 +1,30 @@
 "use client";
 
 import {
+  KeyboardEvent as ReactKeyboardEvent,
   PointerEvent as ReactPointerEvent,
   useCallback,
   useEffect,
   useRef,
   useState,
 } from "react";
+import {
+  rasterizeRectangle,
+  rasterizeThickLine,
+} from "../lib/drawing-geometry.mjs";
+import {
+  applyMaskedPixelEdit,
+  applyPixelPatch,
+  applyUniformPixelEdit,
+  createPixelPatch,
+} from "../lib/editor-history.mjs";
+import {
+  clientPointToSource,
+  fitZoomPercent,
+  zoomAnchorScrollDelta,
+} from "../lib/editor-viewport.mjs";
 import { binarizePixels } from "../lib/map-processing.mjs";
 import {
-  applyRemovalMask,
   buildCleanupSuggestion,
   cropPixels,
   floodFillReachable,
@@ -42,14 +57,48 @@ type CleanupEditorProps = {
   onResolutionChange: (resolution: number) => void;
 };
 
-type Tool = "erase" | "wall" | "reachability" | "calibration";
+type Tool = "erase" | "wall" | "pan" | "reachability" | "calibration";
+type DrawingShape = "freehand" | "line" | "rectangle" | "filledRectangle";
 type Point = { x: number; y: number };
-type HistoryPatch = { indices: Uint32Array; previous: Uint8Array };
+type HistoryPatch = {
+  indices: Uint32Array;
+  before: Uint8Array;
+  after: Uint8Array;
+};
+type ShapePreview = {
+  start: Point;
+  end: Point;
+  shape: Exclude<DrawingShape, "freehand">;
+  value: 0 | 255;
+  thickness: number;
+};
+type ActiveGesture =
+  | {
+      kind: "freehand";
+      pointerId: number;
+      value: 0 | 255;
+      thickness: number;
+      lastPoint: Point;
+      previous: Map<number, number>;
+    }
+  | ({ kind: "shape"; pointerId: number } & ShapePreview)
+  | {
+      kind: "pan";
+      pointerId: number;
+      startClientX: number;
+      startClientY: number;
+      startScrollLeft: number;
+      startScrollTop: number;
+    };
 
 type CropInputs = Record<keyof CropBounds, string>;
 
 const MAX_RENDER_PIXELS = 2_000_000;
 const MAX_UNDO_STEPS = 30;
+const MAX_HISTORY_BYTES = 96 * 1024 * 1024;
+const MIN_ZOOM = 10;
+const MAX_ZOOM = 800;
+const ZOOM_FACTOR = 1.25;
 
 function fullCrop(width: number, height: number): CropBounds {
   return { left: 0, top: 0, right: width, bottom: height };
@@ -127,7 +176,11 @@ export default function CleanupEditor({
   onResultChange,
   onResolutionChange,
 }: CleanupEditorProps) {
+  const editorRef = useRef<HTMLElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const canvasStageRef = useRef<HTMLDivElement | null>(null);
   const grayscaleRef = useRef<Uint8Array | null>(null);
   const baselineRef = useRef<Uint8Array | null>(null);
   const pixelsRef = useRef<Uint8Array | null>(null);
@@ -146,9 +199,11 @@ export default function CleanupEditor({
   } | null>(null);
   const reachableRef = useRef<Uint8Array | null>(null);
   const historyRef = useRef<HistoryPatch[]>([]);
-  const activePointerRef = useRef<number | null>(null);
-  const lastPaintPointRef = useRef<Point | null>(null);
-  const strokePreviousRef = useRef<Map<number, number> | null>(null);
+  const redoRef = useRef<HistoryPatch[]>([]);
+  const activeGestureRef = useRef<ActiveGesture | null>(null);
+  const spaceHeldRef = useRef(false);
+  const zoomRef = useRef(100);
+  const workspaceRevisionRef = useRef(0);
   const onResultChangeRef = useRef(onResultChange);
 
   const [cropInputs, setCropInputs] = useState<CropInputs>(() =>
@@ -156,8 +211,11 @@ export default function CleanupEditor({
   );
   const [workSize, setWorkSize] = useState({ width, height });
   const [tool, setTool] = useState<Tool>("erase");
+  const [drawingShape, setDrawingShape] = useState<DrawingShape>("freehand");
+  const [shapePreview, setShapePreview] = useState<ShapePreview | null>(null);
   const [brushSize, setBrushSize] = useState(12);
   const [zoom, setZoom] = useState(100);
+  const [isPanning, setIsPanning] = useState(false);
   const [lightCutoff, setLightCutoff] = useState(210);
   const [minimumLineLength, setMinimumLineLength] = useState(80);
   const [maximumLineThickness, setMaximumLineThickness] = useState(2);
@@ -176,6 +234,7 @@ export default function CleanupEditor({
   const [isScanning, setIsScanning] = useState(false);
   const [revision, setRevision] = useState(0);
   const [undoCount, setUndoCount] = useState(0);
+  const [redoCount, setRedoCount] = useState(0);
 
   useEffect(() => {
     onResultChangeRef.current = onResultChange;
@@ -185,7 +244,7 @@ export default function CleanupEditor({
     const pixels = pixelsRef.current;
     if (!pixels) return;
     onResultChangeRef.current({
-      pixels,
+      pixels: pixels.slice(),
       width: sizeRef.current.width,
       height: sizeRef.current.height,
       crop: cropRef.current,
@@ -196,9 +255,12 @@ export default function CleanupEditor({
     suggestionRef.current = null;
     suggestionPreviewRef.current = null;
     reachableRef.current = null;
+    activeGestureRef.current = null;
     setSuggestionCount(0);
     setReachableStats(null);
     setCalibrationPoints([]);
+    setShapePreview(null);
+    setIsPanning(false);
   }, []);
 
   const replaceWorkspace = useCallback(
@@ -254,7 +316,10 @@ export default function CleanupEditor({
         cropRef.current = resultCrop;
         sizeRef.current = { width: result.width, height: result.height };
         historyRef.current = [];
+        redoRef.current = [];
+        workspaceRevisionRef.current += 1;
         setUndoCount(0);
+        setRedoCount(0);
         clearTransientOverlays();
         setCropInputs(cropToInputs(resultCrop));
         setWorkSize({ width: result.width, height: result.height });
@@ -262,7 +327,7 @@ export default function CleanupEditor({
         setRevision((current) => current + 1);
 
         onResultChangeRef.current({
-          pixels: pixelsRef.current,
+          pixels: pixelsRef.current.slice(),
           width: result.width,
           height: result.height,
           crop: resultCrop,
@@ -336,7 +401,7 @@ export default function CleanupEditor({
               )
             : isMaskPixelSet(suggestion, sourceIndex);
 
-        if (isSuggested) {
+        if (isSuggested && value !== 255) {
           imageData.data[targetIndex] = 230;
           imageData.data[targetIndex + 1] = 63;
           imageData.data[targetIndex + 2] = 54;
@@ -354,10 +419,70 @@ export default function CleanupEditor({
     }
 
     context.putImageData(imageData, 0, 0);
+  }, [workSize.height, workSize.width]);
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(renderCanvas);
+    return () => window.cancelAnimationFrame(frame);
+  }, [renderCanvas, revision]);
+
+  const renderPreviewCanvas = useCallback(() => {
+    const canvas = previewCanvasRef.current;
+    if (!canvas || workSize.width < 1 || workSize.height < 1) return;
+
+    const renderSize = renderDimensions(workSize.width, workSize.height);
+    if (canvas.width !== renderSize.width) canvas.width = renderSize.width;
+    if (canvas.height !== renderSize.height) canvas.height = renderSize.height;
+
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+
+    const scaleX = renderSize.width / workSize.width;
+    const scaleY = renderSize.height / workSize.height;
+
+    if (shapePreview) {
+      const { start, end, shape, thickness, value } = shapePreview;
+      const startX = (start.x + 0.5) * scaleX;
+      const startY = (start.y + 0.5) * scaleY;
+      const endX = (end.x + 0.5) * scaleX;
+      const endY = (end.y + 0.5) * scaleY;
+      const previewWidth = Math.max(
+        1,
+        thickness * ((scaleX + scaleY) / 2),
+      );
+
+      context.save();
+      context.lineCap = "round";
+      context.lineJoin = "round";
+      context.lineWidth = previewWidth;
+      context.strokeStyle =
+        value === 255 ? "rgba(66, 171, 137, 0.78)" : "rgba(16, 37, 45, 0.76)";
+      context.fillStyle =
+        value === 255 ? "rgba(125, 205, 166, 0.44)" : "rgba(16, 37, 45, 0.46)";
+
+      if (shape === "line") {
+        context.beginPath();
+        context.moveTo(startX, startY);
+        context.lineTo(endX, endY);
+        context.stroke();
+      } else if (shape === "filledRectangle") {
+        const left = Math.min(start.x, end.x) * scaleX;
+        const top = Math.min(start.y, end.y) * scaleY;
+        const rectangleWidth = (Math.abs(end.x - start.x) + 1) * scaleX;
+        const rectangleHeight = (Math.abs(end.y - start.y) + 1) * scaleY;
+        context.fillRect(left, top, rectangleWidth, rectangleHeight);
+      } else {
+        const left = Math.min(startX, endX);
+        const top = Math.min(startY, endY);
+        const rectangleWidth = Math.max(scaleX, Math.abs(endX - startX));
+        const rectangleHeight = Math.max(scaleY, Math.abs(endY - startY));
+        context.strokeRect(left, top, rectangleWidth, rectangleHeight);
+      }
+      context.restore();
+    }
 
     if (calibrationPoints.length > 0) {
-      const scaleX = renderWidth / workSize.width;
-      const scaleY = renderHeight / workSize.height;
       context.save();
       context.strokeStyle = "#ff9f43";
       context.fillStyle = "#ff9f43";
@@ -389,45 +514,59 @@ export default function CleanupEditor({
       }
       context.restore();
     }
-  }, [calibrationPoints, workSize.height, workSize.width]);
+  }, [calibrationPoints, shapePreview, workSize.height, workSize.width]);
 
   useEffect(() => {
-    const frame = window.requestAnimationFrame(renderCanvas);
+    const frame = window.requestAnimationFrame(renderPreviewCanvas);
     return () => window.cancelAnimationFrame(frame);
-  }, [renderCanvas, revision]);
+  }, [renderPreviewCanvas]);
 
   const pushHistory = useCallback((patch: HistoryPatch) => {
     if (patch.indices.length === 0) return;
     historyRef.current.push(patch);
-    if (historyRef.current.length > MAX_UNDO_STEPS) {
+    redoRef.current = [];
+    const historyBytes = () =>
+      historyRef.current.reduce(
+        (total, entry) =>
+          total +
+          entry.indices.byteLength +
+          entry.before.byteLength +
+          entry.after.byteLength,
+        0,
+      );
+    while (
+      historyRef.current.length > 1 &&
+      (historyRef.current.length > MAX_UNDO_STEPS ||
+        historyBytes() > MAX_HISTORY_BYTES)
+    ) {
       historyRef.current.shift();
     }
     setUndoCount(historyRef.current.length);
+    setRedoCount(0);
   }, []);
 
-  const pointFromEvent = (event: ReactPointerEvent<HTMLCanvasElement>): Point => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    return {
-      x: clamp(
-        Math.floor(((event.clientX - rect.left) / rect.width) * workSize.width),
-        0,
-        workSize.width - 1,
-      ),
-      y: clamp(
-        Math.floor(((event.clientY - rect.top) / rect.height) * workSize.height),
-        0,
-        workSize.height - 1,
-      ),
-    };
-  };
+  const pointFromEvent = (
+    event: ReactPointerEvent<HTMLDivElement>,
+  ): Point =>
+    clientPointToSource(
+      event.clientX,
+      event.clientY,
+      event.currentTarget.getBoundingClientRect(),
+      workSize.width,
+      workSize.height,
+    );
 
-  const paintAt = useCallback(
-    (point: Point, value: 0 | 255) => {
+  const recordPaintAt = useCallback(
+    (
+      point: Point,
+      value: 0 | 255,
+      thickness: number,
+      previous: Map<number, number>,
+    ) => {
       const pixels = pixelsRef.current;
-      const previous = strokePreviousRef.current;
-      if (!pixels || !previous) return;
+      if (!pixels) return;
 
-      const radius = Math.max(0.5, brushSize / 2);
+      const radius = Math.max(0.5, thickness / 2);
       const xStart = Math.max(0, Math.floor(point.x - radius));
       const xEnd = Math.min(workSize.width - 1, Math.ceil(point.x + radius));
       const yStart = Math.max(0, Math.floor(point.y - radius));
@@ -456,58 +595,158 @@ export default function CleanupEditor({
         value,
       );
     },
-    [brushSize, workSize.height, workSize.width],
+    [workSize.height, workSize.width],
   );
 
   const paintSegment = useCallback(
-    (from: Point, to: Point, value: 0 | 255) => {
+    (
+      from: Point,
+      to: Point,
+      value: 0 | 255,
+      thickness: number,
+      previous: Map<number, number>,
+    ) => {
       const distance = Math.hypot(to.x - from.x, to.y - from.y);
-      const spacing = Math.max(1, brushSize * 0.3);
+      const spacing = Math.max(1, thickness * 0.3);
       const steps = Math.max(1, Math.ceil(distance / spacing));
       for (let step = 1; step <= steps; step += 1) {
         const progress = step / steps;
-        paintAt(
+        recordPaintAt(
           {
             x: Math.round(from.x + (to.x - from.x) * progress),
             y: Math.round(from.y + (to.y - from.y) * progress),
           },
           value,
+          thickness,
+          previous,
         );
       }
     },
-    [brushSize, paintAt],
+    [recordPaintAt],
   );
 
-  const finishStroke = useCallback(() => {
-    const previous = strokePreviousRef.current;
-    if (previous && previous.size > 0) {
-      const indices = new Uint32Array(previous.size);
-      const values = new Uint8Array(previous.size);
-      let target = 0;
-      for (const [index, value] of previous) {
-        indices[target] = index;
-        values[target] = value;
-        target += 1;
-      }
-      pushHistory({ indices, previous: values });
+  const commitPreviousValues = useCallback(
+    (previous: Map<number, number>, description: (count: number) => string) => {
+      const pixels = pixelsRef.current;
+      if (!pixels) return false;
+      const patch = createPixelPatch(pixels, previous) as HistoryPatch;
+      if (patch.indices.length === 0) return false;
+
+      pushHistory(patch);
       reachableRef.current = null;
       setReachableStats(null);
-      setStatus(
-        tool === "erase"
-          ? `Erased ${previous.size.toLocaleString()} source pixels.`
-          : `Drew ${previous.size.toLocaleString()} wall pixels.`,
-      );
+      setStatus(description(patch.indices.length));
+      setRevision((current) => current + 1);
       publishResult();
-    }
-    strokePreviousRef.current = null;
-    lastPaintPointRef.current = null;
-    activePointerRef.current = null;
-    setRevision((current) => current + 1);
-  }, [publishResult, pushHistory, tool]);
+      return true;
+    },
+    [publishResult, pushHistory],
+  );
 
-  const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (!pixelsRef.current) return;
+  const commitPatch = useCallback(
+    (patch: HistoryPatch, description: (count: number) => string) => {
+      if (patch.indices.length === 0) return false;
+      pushHistory(patch);
+      reachableRef.current = null;
+      setReachableStats(null);
+      setStatus(description(patch.indices.length));
+      setRevision((current) => current + 1);
+      publishResult();
+      return true;
+    },
+    [publishResult, pushHistory],
+  );
+
+  const commitShape = useCallback(
+    (gesture: Extract<ActiveGesture, { kind: "shape" }>) => {
+      const pixels = pixelsRef.current;
+      if (!pixels) return;
+
+      const indices =
+        gesture.shape === "line"
+          ? rasterizeThickLine(
+              workSize.width,
+              workSize.height,
+              gesture.start.x,
+              gesture.start.y,
+              gesture.end.x,
+              gesture.end.y,
+              gesture.thickness,
+            )
+          : rasterizeRectangle(
+              workSize.width,
+              workSize.height,
+              gesture.start.x,
+              gesture.start.y,
+              gesture.end.x,
+              gesture.end.y,
+              {
+                filled: gesture.shape === "filledRectangle",
+                thickness: gesture.thickness,
+              },
+            );
+      const patch = applyUniformPixelEdit(
+        pixels,
+        indices,
+        gesture.value,
+      ) as HistoryPatch;
+
+      const shapeName =
+        gesture.shape === "line"
+          ? "line"
+          : gesture.shape === "filledRectangle"
+            ? "filled rectangle"
+            : "rectangle";
+      commitPatch(patch, (count) =>
+        gesture.value === 255
+          ? `Erased ${count.toLocaleString()} pixels with a ${shapeName}.`
+          : `Drew ${count.toLocaleString()} wall pixels with a ${shapeName}.`,
+      );
+    },
+    [commitPatch, workSize.height, workSize.width],
+  );
+
+  const cancelActiveGesture = useCallback(() => {
+    const gesture = activeGestureRef.current;
+    const pixels = pixelsRef.current;
+    if (gesture?.kind === "freehand" && pixels) {
+      for (const [index, value] of gesture.previous) pixels[index] = value;
+      if (gesture.previous.size > 0) {
+        setRevision((current) => current + 1);
+      }
+    }
+    activeGestureRef.current = null;
+    setShapePreview(null);
+    setIsPanning(false);
+  }, []);
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (
+      !pixelsRef.current ||
+      activeGestureRef.current ||
+      (event.pointerType === "mouse" && event.button !== 0)
+    ) {
+      return;
+    }
     event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+
+    if (tool === "pan" || spaceHeldRef.current) {
+      const viewport = canvasScrollRef.current;
+      if (!viewport) return;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      activeGestureRef.current = {
+        kind: "pan",
+        pointerId: event.pointerId,
+        startClientX: event.clientX,
+        startClientY: event.clientY,
+        startScrollLeft: viewport.scrollLeft,
+        startScrollTop: viewport.scrollTop,
+      };
+      setIsPanning(true);
+      return;
+    }
+
     const point = pointFromEvent(event);
 
     if (tool === "reachability") {
@@ -542,30 +781,114 @@ export default function CleanupEditor({
       return;
     }
 
+    if (tool !== "erase" && tool !== "wall") return;
+
     event.currentTarget.setPointerCapture(event.pointerId);
-    activePointerRef.current = event.pointerId;
-    lastPaintPointRef.current = point;
-    strokePreviousRef.current = new Map();
-    paintAt(point, tool === "erase" ? 255 : 0);
-    setRevision((current) => current + 1);
+    const value: 0 | 255 = tool === "erase" ? 255 : 0;
+    if (drawingShape === "freehand") {
+      const previous = new Map<number, number>();
+      activeGestureRef.current = {
+        kind: "freehand",
+        pointerId: event.pointerId,
+        value,
+        thickness: brushSize,
+        lastPoint: point,
+        previous,
+      };
+      recordPaintAt(point, value, brushSize, previous);
+      setRevision((current) => current + 1);
+      return;
+    }
+
+    const preview: ShapePreview = {
+      start: point,
+      end: point,
+      shape: drawingShape,
+      value,
+      thickness: brushSize,
+    };
+    activeGestureRef.current = {
+      kind: "shape",
+      pointerId: event.pointerId,
+      ...preview,
+    };
+    setShapePreview(preview);
   };
 
-  const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (activePointerRef.current !== event.pointerId) return;
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const gesture = activeGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
     event.preventDefault();
+
+    if (gesture.kind === "pan") {
+      const viewport = canvasScrollRef.current;
+      if (!viewport) return;
+      viewport.scrollLeft =
+        gesture.startScrollLeft - (event.clientX - gesture.startClientX);
+      viewport.scrollTop =
+        gesture.startScrollTop - (event.clientY - gesture.startClientY);
+      return;
+    }
+
     const point = pointFromEvent(event);
-    const previousPoint = lastPaintPointRef.current ?? point;
-    paintSegment(previousPoint, point, tool === "erase" ? 255 : 0);
-    lastPaintPointRef.current = point;
-    setRevision((current) => current + 1);
+    if (gesture.kind === "freehand") {
+      paintSegment(
+        gesture.lastPoint,
+        point,
+        gesture.value,
+        gesture.thickness,
+        gesture.previous,
+      );
+      gesture.lastPoint = point;
+      setRevision((current) => current + 1);
+      return;
+    }
+
+    gesture.end = point;
+    setShapePreview({
+      start: gesture.start,
+      end: point,
+      shape: gesture.shape,
+      value: gesture.value,
+      thickness: gesture.thickness,
+    });
   };
 
-  const handlePointerEnd = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (activePointerRef.current !== event.pointerId) return;
+  const handlePointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const gesture = activeGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    finishStroke();
+    activeGestureRef.current = null;
+
+    if (gesture.kind === "pan") {
+      setIsPanning(false);
+      return;
+    }
+
+    if (gesture.kind === "freehand") {
+      commitPreviousValues(gesture.previous, (count) =>
+        gesture.value === 255
+          ? `Erased ${count.toLocaleString()} source pixels.`
+          : `Drew ${count.toLocaleString()} wall pixels.`,
+      );
+      return;
+    }
+
+    const completedGesture = {
+      ...gesture,
+      end: pointFromEvent(event),
+    };
+    setShapePreview(null);
+    commitShape(completedGesture);
+  };
+
+  const handlePointerCancel = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const gesture = activeGestureRef.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    cancelActiveGesture();
+    setStatus("Pending map edit cancelled without changing the saved map.");
   };
 
   const applyCrop = () => {
@@ -602,6 +925,7 @@ export default function CleanupEditor({
       return;
     }
 
+    const scanWorkspaceRevision = workspaceRevisionRef.current;
     setIsScanning(true);
     setStatus("Scanning light marks, thin lines, and small components…");
     window.requestAnimationFrame(() => {
@@ -618,6 +942,7 @@ export default function CleanupEditor({
             maxSmallComponentArea: maximumSmallArea,
           },
         );
+        if (workspaceRevisionRef.current !== scanWorkspaceRevision) return;
         const count = countValue(mask, 1);
         suggestionRef.current = mask;
         suggestionPreviewRef.current = downsampleMask(
@@ -641,35 +966,23 @@ export default function CleanupEditor({
   };
 
   const applySuggestions = () => {
+    if (activeGestureRef.current) cancelActiveGesture();
     const pixels = pixelsRef.current;
     const mask = suggestionRef.current;
     if (!pixels || !mask || suggestionCount === 0) return;
 
-    let changedCount = 0;
-    for (let index = 0; index < pixels.length; index += 1) {
-      if (mask[index] && pixels[index] !== 255) changedCount += 1;
-    }
-    const indices = new Uint32Array(changedCount);
-    const previous = new Uint8Array(changedCount);
-    let target = 0;
-    for (let index = 0; index < pixels.length; index += 1) {
-      if (mask[index] && pixels[index] !== 255) {
-        indices[target] = index;
-        previous[target] = pixels[index];
-        target += 1;
-      }
-    }
-
-    pixelsRef.current = applyRemovalMask(pixels, mask);
-    pushHistory({ indices, previous });
+    const patch = applyMaskedPixelEdit(pixels, mask, 255) as HistoryPatch;
+    if (patch.indices.length > 0) pushHistory(patch);
     suggestionRef.current = null;
     suggestionPreviewRef.current = null;
     reachableRef.current = null;
     setSuggestionCount(0);
     setReachableStats(null);
-    setStatus(`Applied cleanup to ${changedCount.toLocaleString()} wall pixels.`);
+    setStatus(
+      `Applied cleanup to ${patch.indices.length.toLocaleString()} wall pixels.`,
+    );
     setRevision((current) => current + 1);
-    publishResult();
+    if (patch.indices.length > 0) publishResult();
   };
 
   const clearSuggestions = () => {
@@ -680,27 +993,48 @@ export default function CleanupEditor({
     setRevision((current) => current + 1);
   };
 
-  const undo = () => {
+  const undo = useCallback(() => {
+    if (activeGestureRef.current) cancelActiveGesture();
     const pixels = pixelsRef.current;
     const patch = historyRef.current.pop();
     if (!pixels || !patch) return;
-    for (let index = 0; index < patch.indices.length; index += 1) {
-      pixels[patch.indices[index]] = patch.previous[index];
-    }
+    applyPixelPatch(pixels, patch, "undo");
+    redoRef.current.push(patch);
+    if (redoRef.current.length > MAX_UNDO_STEPS) redoRef.current.shift();
     reachableRef.current = null;
     setReachableStats(null);
     setUndoCount(historyRef.current.length);
+    setRedoCount(redoRef.current.length);
     setStatus("Last cleanup edit undone.");
     setRevision((current) => current + 1);
     publishResult();
-  };
+  }, [cancelActiveGesture, publishResult]);
+
+  const redo = useCallback(() => {
+    if (activeGestureRef.current) cancelActiveGesture();
+    const pixels = pixelsRef.current;
+    const patch = redoRef.current.pop();
+    if (!pixels || !patch) return;
+    applyPixelPatch(pixels, patch, "redo");
+    historyRef.current.push(patch);
+    if (historyRef.current.length > MAX_UNDO_STEPS) historyRef.current.shift();
+    reachableRef.current = null;
+    setReachableStats(null);
+    setUndoCount(historyRef.current.length);
+    setRedoCount(redoRef.current.length);
+    setStatus("Last undone map edit restored.");
+    setRevision((current) => current + 1);
+    publishResult();
+  }, [cancelActiveGesture, publishResult]);
 
   const resetEdits = () => {
     const baseline = baselineRef.current;
     if (!baseline) return;
     pixelsRef.current = baseline.slice();
     historyRef.current = [];
+    redoRef.current = [];
     setUndoCount(0);
+    setRedoCount(0);
     clearTransientOverlays();
     setStatus("All edits in the current crop were reset.");
     setRevision((current) => current + 1);
@@ -733,6 +1067,202 @@ export default function CleanupEditor({
     }
   };
 
+  const changeZoom = useCallback(
+    (requestedZoom: number, anchor?: { clientX: number; clientY: number }) => {
+      const previousZoom = zoomRef.current;
+      const nextZoom = clamp(
+        Math.round(requestedZoom),
+        MIN_ZOOM,
+        MAX_ZOOM,
+      );
+      if (nextZoom === previousZoom) return;
+
+      const viewport = canvasScrollRef.current;
+      const stage = canvasStageRef.current;
+      let scrollDelta: { x: number; y: number } | null = null;
+      if (viewport && stage) {
+        const viewportRect = viewport.getBoundingClientRect();
+        const anchorX = anchor
+          ? anchor.clientX - viewportRect.left
+          : viewport.clientWidth / 2;
+        const anchorY = anchor
+          ? anchor.clientY - viewportRect.top
+          : viewport.clientHeight / 2;
+        scrollDelta = zoomAnchorScrollDelta(
+          viewport.scrollLeft - stage.offsetLeft,
+          viewport.scrollTop - stage.offsetTop,
+          anchorX,
+          anchorY,
+          previousZoom,
+          nextZoom,
+        );
+      }
+
+      zoomRef.current = nextZoom;
+      setZoom(nextZoom);
+      if (viewport && scrollDelta) {
+        window.requestAnimationFrame(() => {
+          viewport.scrollLeft += scrollDelta.x;
+          viewport.scrollTop += scrollDelta.y;
+        });
+      }
+    },
+    [],
+  );
+
+  const zoomBy = useCallback(
+    (factor: number, anchor?: { clientX: number; clientY: number }) => {
+      const requested = Math.round((zoomRef.current * factor) / 5) * 5;
+      changeZoom(requested, anchor);
+    },
+    [changeZoom],
+  );
+
+  const fitToView = useCallback(() => {
+    const viewport = canvasScrollRef.current;
+    if (!viewport) return;
+    const renderSize = renderDimensions(workSize.width, workSize.height);
+    const usableWidth = Math.max(1, viewport.clientWidth - 28);
+    const usableHeight = Math.max(1, viewport.clientHeight - 28);
+    const fitted = fitZoomPercent(
+      renderSize.width,
+      renderSize.height,
+      usableWidth,
+      usableHeight,
+      { maxPercent: 100 },
+    );
+    const nextZoom = clamp(Math.floor(fitted), MIN_ZOOM, 100);
+    zoomRef.current = nextZoom;
+    setZoom(nextZoom);
+    window.requestAnimationFrame(() => {
+      viewport.scrollLeft = 0;
+      viewport.scrollTop = 0;
+    });
+  }, [workSize.height, workSize.width]);
+
+  useEffect(() => {
+    const viewport = canvasScrollRef.current;
+    if (!viewport) return;
+    const handleWheel = (event: WheelEvent) => {
+      if ((!event.ctrlKey && !event.metaKey) || event.deltaY === 0) return;
+      event.preventDefault();
+      zoomBy(event.deltaY < 0 ? ZOOM_FACTOR : 1 / ZOOM_FACTOR, {
+        clientX: event.clientX,
+        clientY: event.clientY,
+      });
+    };
+
+    viewport.addEventListener("wheel", handleWheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", handleWheel);
+  }, [zoomBy]);
+
+  const handleStageKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const viewport = canvasScrollRef.current;
+    if (event.code === "Space") {
+      event.preventDefault();
+      spaceHeldRef.current = true;
+      return;
+    }
+    if (event.key === "Escape" && activeGestureRef.current) {
+      event.preventDefault();
+      cancelActiveGesture();
+      setStatus("Pending map edit cancelled without changing the saved map.");
+      return;
+    }
+    if (event.key === "+" || event.key === "=") {
+      event.preventDefault();
+      zoomBy(ZOOM_FACTOR);
+      return;
+    }
+    if (event.key === "-") {
+      event.preventDefault();
+      zoomBy(1 / ZOOM_FACTOR);
+      return;
+    }
+    if (event.key === "0") {
+      event.preventDefault();
+      fitToView();
+      return;
+    }
+    if (!viewport) return;
+
+    const scrollStep = event.shiftKey ? 120 : 40;
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      event.preventDefault();
+      viewport.scrollLeft += event.key === "ArrowLeft" ? -scrollStep : scrollStep;
+    } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+      event.preventDefault();
+      viewport.scrollTop += event.key === "ArrowUp" ? -scrollStep : scrollStep;
+    }
+  };
+
+  useEffect(() => {
+    const frame = window.requestAnimationFrame(fitToView);
+    return () => window.cancelAnimationFrame(frame);
+  }, [fitToView]);
+
+  useEffect(() => {
+    if (activeGestureRef.current) cancelActiveGesture();
+  }, [cancelActiveGesture, drawingShape, tool]);
+
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null) => {
+      const element = target instanceof HTMLElement ? target : null;
+      return Boolean(
+        element?.isContentEditable ||
+          element?.closest("input, textarea, select, [contenteditable='true']"),
+      );
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (isEditableTarget(event.target)) return;
+      if (event.code === "Space") {
+        const activeElement = document.activeElement;
+        if (
+          activeElement instanceof HTMLElement &&
+          editorRef.current?.contains(activeElement)
+        ) {
+          event.preventDefault();
+          spaceHeldRef.current = true;
+        }
+        return;
+      }
+      if (!(event.ctrlKey || event.metaKey)) return;
+      const key = event.key.toLowerCase();
+      if (key === "z") {
+        event.preventDefault();
+        if (activeGestureRef.current) {
+          cancelActiveGesture();
+        } else if (event.shiftKey) {
+          redo();
+        } else {
+          undo();
+        }
+      } else if (key === "y") {
+        event.preventDefault();
+        if (activeGestureRef.current) {
+          cancelActiveGesture();
+        } else {
+          redo();
+        }
+      }
+    };
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (event.code === "Space") spaceHeldRef.current = false;
+    };
+    const handleBlur = () => {
+      spaceHeldRef.current = false;
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleBlur);
+    };
+  }, [cancelActiveGesture, redo, undo]);
+
   const calibrationPixelDistance =
     calibrationPoints.length === 2
       ? Math.hypot(
@@ -741,8 +1271,19 @@ export default function CleanupEditor({
         )
       : null;
 
+  const previewSize = renderDimensions(workSize.width, workSize.height);
+  const stageWidth = Math.max(1, Math.round((previewSize.width * zoom) / 100));
+  const stageHeight = Math.max(
+    1,
+    Math.round((previewSize.height * zoom) / 100),
+  );
+
   return (
-    <section className="cleanup-editor" aria-labelledby="cleanup-title">
+    <section
+      ref={editorRef}
+      className="cleanup-editor"
+      aria-labelledby="cleanup-title"
+    >
       <div className="cleanup-heading">
         <div>
           <span className="cleanup-step">02 · CLEAN &amp; CALIBRATE</span>
@@ -895,9 +1436,10 @@ export default function CleanupEditor({
           <div>
             <h3>3. Correct and validate manually</h3>
             <p className="cleanup-help" id="cleanup-canvas-help">
-              White erases obstacles; black restores walls. Connectivity shows
-              the white area reachable from one selected point; it is a topology
-              check and does not include robot footprint or costmap inflation.
+              White erases obstacles; black restores walls. Use Brush for
+              freehand edits or drag a Line or Rectangle for straight geometry.
+              Pan with the Pan tool or hold Space. Connectivity is only a
+              topology check; it does not include robot footprint or inflation.
             </p>
           </div>
           <div className="cleanup-zoom-control">
@@ -905,13 +1447,38 @@ export default function CleanupEditor({
             <input
               id="cleanup-zoom"
               type="range"
-              min={50}
-              max={400}
-              step={25}
+              min={MIN_ZOOM}
+              max={MAX_ZOOM}
+              step={10}
               value={zoom}
-              onChange={(event) => setZoom(Number(event.target.value))}
+              onChange={(event) => changeZoom(Number(event.target.value))}
             />
             <output htmlFor="cleanup-zoom">{zoom}%</output>
+            <div className="cleanup-zoom-buttons" aria-label="Zoom controls">
+              <button
+                type="button"
+                className="cleanup-zoom-button"
+                aria-label="Zoom out"
+                onClick={() => zoomBy(1 / ZOOM_FACTOR)}
+              >
+                −
+              </button>
+              <button
+                type="button"
+                className="cleanup-zoom-button"
+                aria-label="Zoom in"
+                onClick={() => zoomBy(ZOOM_FACTOR)}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className="cleanup-zoom-button"
+                onClick={fitToView}
+              >
+                Fit
+              </button>
+            </div>
           </div>
         </div>
 
@@ -934,6 +1501,14 @@ export default function CleanupEditor({
           </button>
           <button
             type="button"
+            aria-pressed={tool === "pan"}
+            className={tool === "pan" ? "cleanup-tool-active" : ""}
+            onClick={() => setTool("pan")}
+          >
+            Pan
+          </button>
+          <button
+            type="button"
             aria-pressed={tool === "reachability"}
             className={tool === "reachability" ? "cleanup-tool-active" : ""}
             onClick={() => setTool("reachability")}
@@ -948,15 +1523,40 @@ export default function CleanupEditor({
           >
             Scale endpoints
           </button>
+          <div className="cleanup-shape-group" role="group" aria-label="Drawing shape">
+            <span className="cleanup-shape-label">Shape</span>
+            {(
+              [
+                ["freehand", "Brush"],
+                ["line", "Line"],
+                ["rectangle", "Rectangle"],
+                ["filledRectangle", "Filled rectangle"],
+              ] as const
+            ).map(([shape, label]) => (
+              <button
+                type="button"
+                key={shape}
+                aria-pressed={drawingShape === shape}
+                className={drawingShape === shape ? "cleanup-tool-active" : ""}
+                disabled={tool !== "erase" && tool !== "wall"}
+                onClick={() => setDrawingShape(shape)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           <label className="cleanup-brush-field">
-            Brush size
+            Width
             <input
               type="number"
               min={1}
               max={500}
               step={1}
               value={brushSize}
-              disabled={tool !== "erase" && tool !== "wall"}
+              disabled={
+                (tool !== "erase" && tool !== "wall") ||
+                drawingShape === "filledRectangle"
+              }
               onChange={(event) =>
                 setBrushSize(clamp(Number(event.target.value) || 1, 1, 500))
               }
@@ -968,8 +1568,18 @@ export default function CleanupEditor({
             onClick={undo}
             disabled={undoCount === 0}
             className="cleanup-secondary"
+            aria-keyshortcuts="Control+Z Meta+Z"
           >
-            Undo
+            Undo{undoCount > 0 ? ` (${undoCount})` : ""}
+          </button>
+          <button
+            type="button"
+            onClick={redo}
+            disabled={redoCount === 0}
+            className="cleanup-secondary"
+            aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y Meta+Y"
+          >
+            Redo{redoCount > 0 ? ` (${redoCount})` : ""}
           </button>
           <button
             type="button"
@@ -980,25 +1590,39 @@ export default function CleanupEditor({
           </button>
         </div>
 
-        <div className="cleanup-canvas-scroll">
-          <canvas
-            ref={canvasRef}
-            className={`cleanup-canvas cleanup-canvas-tool-${tool}`}
-            style={{ width: `${zoom}%`, height: "auto", touchAction: "none" }}
+        <div ref={canvasScrollRef} className="cleanup-canvas-scroll">
+          {/* The labeled application surface intentionally owns pointer and keyboard map editing. */}
+          {/* eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions, jsx-a11y/no-noninteractive-tabindex */}
+          <div tabIndex={0}
+            ref={canvasStageRef}
+            className={`cleanup-canvas-stage cleanup-canvas-tool-${tool}${
+              isPanning ? " cleanup-canvas-is-panning" : ""
+            }`}
+            style={{ width: stageWidth, height: stageHeight }}
+            role="application"
+            aria-label="Editable binary navigation map"
+            aria-describedby="cleanup-canvas-help"
+            aria-keyshortcuts="Space ArrowUp ArrowDown ArrowLeft ArrowRight + - 0 Escape"
+            onKeyDown={handleStageKeyDown}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerEnd}
-            onPointerCancel={handlePointerEnd}
+            onPointerCancel={handlePointerCancel}
             onContextMenu={(event) => event.preventDefault()}
-            role="img"
-            aria-label="Editable binary navigation map"
-            aria-describedby="cleanup-canvas-help"
-          />
+          >
+            <canvas ref={canvasRef} className="cleanup-canvas" aria-hidden="true" />
+            <canvas
+              ref={previewCanvasRef}
+              className="cleanup-preview-canvas"
+              aria-hidden="true"
+            />
+          </div>
         </div>
         <p className="cleanup-render-note">
           Large-image preview is downsampled for speed; painting and export use
           the full {workSize.width.toLocaleString()} ×{" "}
-          {workSize.height.toLocaleString()} source pixels.
+          {workSize.height.toLocaleString()} source pixels. Ctrl/Cmd + wheel
+          zooms at the pointer; Ctrl/Cmd + Z undoes and Shift + Z redoes.
         </p>
 
         {reachableStats && (

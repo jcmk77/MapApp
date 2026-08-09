@@ -382,7 +382,7 @@ fieldset.cleanup-section {
 .cleanup-zoom-control {
   min-width: 235px;
   display: grid;
-  grid-template-columns: auto minmax(100px, 1fr) 48px;
+  grid-template-columns: auto minmax(100px, 1fr) 48px auto;
   align-items: center;
   gap: 9px;
   color: var(--ink-soft);
@@ -394,6 +394,36 @@ fieldset.cleanup-section {
   text-align: right;
 }
 
+.cleanup-zoom-buttons {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cleanup-zoom-button {
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  font-size: 0.68rem;
+  font-weight: 720;
+}
+
+.cleanup-zoom-button:hover {
+  border-color: var(--line-strong);
+  background: #f2f3ed;
+}
+
+.cleanup-zoom-button:focus-visible {
+  border-color: var(--navy);
+  outline: 3px solid rgba(185, 242, 220, 0.75);
+  outline-offset: 1px;
+}
+
 .cleanup-toolbar {
   margin: 14px 0 12px;
   padding: 10px;
@@ -402,16 +432,36 @@ fieldset.cleanup-section {
   background: #f0f1eb;
 }
 
-.cleanup-toolbar > button:not(.cleanup-secondary) {
+.cleanup-toolbar button:not(.cleanup-secondary) {
   border-color: var(--line);
   background: var(--surface);
   color: var(--ink-soft);
 }
 
-.cleanup-toolbar > button.cleanup-tool-active {
+.cleanup-toolbar button.cleanup-tool-active {
   border-color: var(--navy);
   background: var(--navy);
   color: white;
+}
+
+.cleanup-shape-group {
+  min-height: 42px;
+  padding-left: 9px;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  border-left: 1px solid var(--line);
+}
+
+.cleanup-shape-label {
+  margin-right: 2px;
+  color: var(--ink-soft);
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
 }
 
 .cleanup-brush-field {
@@ -430,6 +480,7 @@ fieldset.cleanup-section {
 }
 
 .cleanup-canvas-scroll {
+  position: relative;
   width: 100%;
   min-height: 320px;
   max-height: min(72vh, 760px);
@@ -444,15 +495,65 @@ fieldset.cleanup-section {
     linear-gradient(45deg, #dfe2dc 25%, #eef0ea 25%) 9px -9px / 18px 18px;
 }
 
-.cleanup-canvas {
-  display: block;
-  max-width: none;
-  margin: 0 auto;
+.cleanup-canvas-stage {
+  position: relative;
+  min-width: 1px;
+  margin: 0;
   background: white;
   box-shadow: 0 10px 30px rgba(16, 37, 45, 0.16);
+  line-height: 0;
+  touch-action: none;
   user-select: none;
 }
 
+.cleanup-canvas-stage:focus-visible {
+  outline: 3px solid var(--mint-strong);
+  outline-offset: 3px;
+}
+
+.cleanup-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  margin: 0;
+  background: white;
+  pointer-events: none;
+  user-select: none;
+}
+
+.cleanup-preview-canvas {
+  position: absolute;
+  z-index: 1;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  pointer-events: none;
+}
+
+.cleanup-canvas-stage.cleanup-canvas-tool-erase,
+.cleanup-canvas-stage.cleanup-canvas-tool-wall {
+  cursor: crosshair;
+}
+
+.cleanup-canvas-stage.cleanup-canvas-tool-reachability {
+  cursor: cell;
+}
+
+.cleanup-canvas-stage.cleanup-canvas-tool-calibration {
+  cursor: crosshair;
+}
+
+.cleanup-canvas-stage.cleanup-canvas-tool-pan {
+  cursor: grab;
+}
+
+.cleanup-canvas-stage.cleanup-canvas-is-panning {
+  cursor: grabbing;
+}
+
+/* Retain tool cursors if an older render places the modifier on the canvas. */
 .cleanup-canvas-tool-erase,
 .cleanup-canvas-tool-wall {
   cursor: crosshair;
@@ -464,6 +565,14 @@ fieldset.cleanup-section {
 
 .cleanup-canvas-tool-calibration {
   cursor: crosshair;
+}
+
+.cleanup-canvas-tool-pan {
+  cursor: grab;
+}
+
+.cleanup-canvas-is-panning {
+  cursor: grabbing;
 }
 
 .cleanup-render-note {
@@ -1407,14 +1516,45 @@ footer p {
   .cleanup-zoom-control {
     width: 100%;
     min-width: 0;
+    grid-template-columns: auto minmax(80px, 1fr) 48px;
+  }
+
+  .cleanup-zoom-buttons {
+    grid-column: 1 / -1;
+    width: 100%;
+  }
+
+  .cleanup-zoom-button {
+    min-width: 44px;
+    min-height: 44px;
+    flex: 1 1 0;
   }
 
   .cleanup-toolbar {
     align-items: stretch;
   }
 
-  .cleanup-toolbar > button {
+  .cleanup-toolbar > button,
+  .cleanup-shape-group > button {
+    min-height: 44px;
     flex: 1 1 135px;
+  }
+
+  .cleanup-actions button,
+  .cleanup-reachability-result button,
+  .cleanup-calibration-controls button {
+    min-height: 44px;
+  }
+
+  .cleanup-shape-group {
+    flex: 1 1 100%;
+    padding: 9px 0 0;
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+
+  .cleanup-shape-label {
+    flex: 1 1 100%;
   }
 
   .cleanup-brush-field {

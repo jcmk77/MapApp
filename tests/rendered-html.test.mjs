@@ -91,6 +91,58 @@ test("keeps ROS-compatible defaults and binary PGM generation", async () => {
   assert.ok(pdfWorker.size > 1_000_000);
 });
 
+test("includes reversible shape editing and large-map viewport controls", async () => {
+  const editor = await readFile(
+    new URL("../app/CleanupEditor.tsx", import.meta.url),
+    "utf8",
+  );
+
+  // Every committed patch retains both directions, and committing a new edit
+  // invalidates the redo branch.
+  assert.match(editor, /const redoRef = useRef<HistoryPatch\[\]>/);
+  assert.match(editor, /applyPixelPatch\(pixels, patch, "undo"\)/);
+  assert.match(editor, /applyPixelPatch\(pixels, patch, "redo"\)/);
+  assert.match(editor, /redoRef\.current = \[\]/);
+  assert.match(editor, /Undo\{undoCount/);
+  assert.match(editor, /Redo\{redoCount/);
+  assert.match(
+    editor,
+    /event\.ctrlKey\s*\|\|\s*event\.metaKey|event\.metaKey\s*\|\|\s*event\.ctrlKey/,
+  );
+  assert.match(editor, /key === "z"/);
+  assert.match(editor, /key === "y"/);
+  assert.match(editor, /event\.shiftKey/);
+
+  // Shape previews use a separate canvas and rasterize only when committed.
+  for (const [shape, label] of [
+    ["freehand", "Brush"],
+    ["line", "Line"],
+    ["rectangle", "Rectangle"],
+    ["filledRectangle", "Filled rectangle"],
+  ]) {
+    assert.match(editor, new RegExp(`\\["${shape}", "${label}"\\]`));
+  }
+  assert.match(editor, /rasterizeThickLine\(/);
+  assert.match(editor, /rasterizeRectangle\(/);
+  assert.match(editor, /previewCanvasRef/);
+  assert.match(editor, /shapePreview/);
+  assert.match(editor, /rgba\(/);
+  assert.match(editor, /onPointerCancel=\{handlePointerCancel\}/);
+  assert.match(editor, /Pending map edit cancelled without changing the saved map/);
+  assert.match(editor, /pixels:\s*pixels\.slice\(\)/);
+
+  // Navigation is view-only and uses source-aware coordinate/zoom helpers.
+  assert.match(editor, />\s*Pan\s*</);
+  assert.match(editor, />\s*Fit\s*</);
+  assert.match(editor, /spaceHeldRef/);
+  assert.match(editor, /clientPointToSource\(/);
+  assert.match(editor, /fitZoomPercent\(/);
+  assert.match(editor, /zoomAnchorScrollDelta\(/);
+  assert.match(editor, /addEventListener\("wheel", handleWheel, \{ passive: false \}\)/);
+  assert.match(editor, /onKeyDown=\{handleStageKeyDown\}/);
+  assert.match(editor, /event\.key === "Escape"/);
+});
+
 test("includes explicit validation for missing files and invalid resolution", async () => {
   const page = await readFile(
     new URL("../app/page.tsx", import.meta.url),
