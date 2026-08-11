@@ -99,10 +99,17 @@ test("keeps ROS-compatible defaults and exact reviewed trinary export", async ()
   assert.match(page, /pdfLoadingTaskRef/);
   assert.match(page, /pdfRenderTaskRef/);
   assert.match(page, /workerSrc = "\/pdf\.worker\.min\.mjs"/);
-  assert.match(page, /resolution: DEFAULTS\.resolution/);
+  assert.match(
+    page,
+    /settingsOverride\?\.resolution \?\? DEFAULTS\.resolution/,
+  );
   assert.match(page, /Wait for the selected floor-plan page to finish rendering/);
   assert.match(page, /disabled=\{isLoadingFile\}/);
-  assert.match(page, /resolutionLocked=\{Boolean\(pdfMeta\)\}/);
+  assert.match(
+    page,
+    /const resolutionIsLocked = Boolean\(pdfMeta \|\| pipelineDraft\)/,
+  );
+  assert.match(page, /resolutionLocked=\{resolutionIsLocked\}/);
   assert.match(editor, /disabled=\{resolutionLocked\}/);
   for (const [startMarker, endMarker] of [
     ["<span>Map mode</span>", "<span>Negate</span>"],
@@ -195,6 +202,33 @@ test("invalidates stale review and download state on export-relevant changes", a
   assert.match(page, /requestedRevision !== mapRevisionRef\.current/);
   assert.match(page, /processedMapRef\.current !== processedMap/);
   assert.match(page, /disabled=\{!reviewReadyForExport\}/);
+});
+
+test("keeps Pipeline drafts behind the existing manual review gates", async () => {
+  const [page, editor, archive] = await Promise.all([
+    readFile(new URL("../app/page.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/CleanupEditor.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../lib/mapforge-bundle.mjs", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(page, /loadMapforgeReviewBundle\(\s*file,\s*\{\s*signal:/s);
+  assert.match(page, /Pipeline bundle loaded locally/);
+  assert.match(page, /Apply Pipeline draft/);
+  assert.match(page, /Revert to raw threshold/);
+  assert.match(page, /grayscalePixels: bundle\.grayscalePixels/);
+  assert.match(page, /pipelineDraft\?\.candidatePixels \?\? null/);
+  assert.match(page, /processedMapRef\.current = null/);
+  assert.match(page, /setProcessedMeta\(null\)/);
+  assert.match(page, /new AbortController\(\)/);
+  assert.match(page, /pipelineLoadAbortRef\.current\?\.abort\(\)/);
+  assert.doesNotMatch(page, /processedMapRef\.current = bundle\.candidatePixels/);
+  assert.match(editor, /initialBinaryPixels\?: Uint8Array \| null/);
+  assert.match(editor, /baselineRef\.current = binary/);
+  assert.match(editor, /resolutionLockTitle/);
+  assert.match(page, /Bundle manifest controls resolution/);
+  assert.match(archive, /validateAiBundleFileNames\(fileNames\)/);
+  assert.match(archive, /failed SHA-256 verification/);
+  assert.match(archive, /validateCandidateBinaryPixels\(/);
 });
 
 test("converts a top-left source crop into a yaw-aware ROS origin", async () => {

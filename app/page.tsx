@@ -24,6 +24,11 @@ import {
   isSupportedMapFile,
   pdfErrorMessage,
 } from "../lib/pdf-processing.mjs";
+import {
+  MAPFORGE_MAX_ARCHIVE_BYTES,
+  isMapforgeBundleFile,
+  loadMapforgeReviewBundle,
+} from "../lib/mapforge-bundle.mjs";
 import { adjustOriginForCrop } from "../lib/preprocessing.mjs";
 import {
   TRINARY_FREE,
@@ -83,6 +88,23 @@ type PdfSource = {
   name: string;
   size: number;
 };
+
+type PipelineDraft = {
+  candidatePixels: Uint8Array;
+  candidatePreviewUrl: string;
+  overlayPreviewUrl: string;
+  sourceKind: "pdf" | "png" | "jpeg";
+  sourceName: string;
+  resolution: number;
+  origin: [number, number, number];
+  pageNumber: number | null;
+  scaleDenominator: number | null;
+  modelName: string;
+  modelVersion: string;
+  warnings: string[];
+};
+
+type EditorBaselineKind = "threshold" | "pipeline";
 
 const DEFAULTS = {
   baseName: "ros_map",
@@ -229,9 +251,15 @@ export default function Home() {
   const [settings, setSettings] = useState(DEFAULTS);
   const [previewUrl, setPreviewUrl] = useState("");
   const [occupancyPreview, setOccupancyPreview] = useState("");
-  const [previewMode, setPreviewMode] = useState<"original" | "occupancy">(
-    "original",
-  );
+  const [previewMode, setPreviewMode] = useState<
+    "original" | "occupancy" | "pipeline"
+  >("original");
+  const [pipelinePreviewKind, setPipelinePreviewKind] = useState<
+    "overlay" | "candidate"
+  >("overlay");
+  const [pipelineDraft, setPipelineDraft] = useState<PipelineDraft | null>(null);
+  const [editorBaselineKind, setEditorBaselineKind] =
+    useState<EditorBaselineKind>("threshold");
   const [imageMeta, setImageMeta] = useState<ImageMeta | null>(null);
   const [editorPixels, setEditorPixels] = useState<Uint8Array | null>(null);
   const [processedMeta, setProcessedMeta] = useState<Omit<
@@ -263,6 +291,8 @@ export default function Home() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const generatedRef = useRef<GeneratedFiles | null>(null);
   const finalMapRef = useRef<FinalMap | null>(null);
+  const pipelineDraftRef = useRef<PipelineDraft | null>(null);
+  const pipelineLoadAbortRef = useRef<AbortController | null>(null);
   const pdfDocumentRef = useRef<PDFDocumentProxy | null>(null);
   const pdfLoadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
   const pdfRenderTaskRef = useRef<RenderTask | null>(null);
@@ -281,6 +311,23 @@ export default function Home() {
     }
     generatedRef.current = null;
     setGenerated(null);
+  }, []);
+
+  const releasePipelineDraft = useCallback(() => {
+    const draft = pipelineDraftRef.current;
+    if (draft) {
+      URL.revokeObjectURL(draft.candidatePreviewUrl);
+      URL.revokeObjectURL(draft.overlayPreviewUrl);
+    }
+    pipelineDraftRef.current = null;
+    setPipelineDraft(null);
+    setEditorBaselineKind("threshold");
+    setPipelinePreviewKind("overlay");
+  }, []);
+
+  const cancelPipelineLoad = useCallback(() => {
+    pipelineLoadAbortRef.current?.abort();
+    pipelineLoadAbortRef.current = null;
   }, []);
 
   const releaseFinalMap = useCallback(() => {
@@ -334,10 +381,21 @@ export default function Home() {
 
   useEffect(() => {
     return () => {
+      const draft = pipelineDraftRef.current;
+      if (draft) {
+        URL.revokeObjectURL(draft.candidatePreviewUrl);
+        URL.revokeObjectURL(draft.overlayPreviewUrl);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
       sourceRevisionRef.current += 1;
+      cancelPipelineLoad();
       disposePdfDocument();
     };
-  }, [disposePdfDocument]);
+  }, [cancelPipelineLoad, disposePdfDocument]);
 
   useEffect(() => {
     const grayscalePixels = grayscalePixelsRef.current;
@@ -399,6 +457,13 @@ export default function Home() {
 
   const handleCalibratedResolution = useCallback(
     (resolution: number) => {
+      if (pipelineDraftRef.current) {
+        setMessage({
+          type: "error",
+          text: "Pipeline bundle resolution is locked to its validated manifest. Re-run the pipeline to use a different resolution.",
+        });
+        return;
+      }
       if (pdfDocumentRef.current) {
         setMessage({
           type: "error",
@@ -427,6 +492,7 @@ export default function Home() {
       source,
       revision,
       nextPdfMeta,
+      settingsOverride,
     }: {
       grayscalePixels: Uint8Array;
       width: number;
@@ -435,6 +501,12 @@ export default function Home() {
       source: PdfSource;
       revision: number;
       nextPdfMeta: PdfMeta | null;
+      settingsOverride?: Partial<
+        Pick<
+          typeof DEFAULTS,
+          "baseName" | "resolution" | "originX" | "originY" | "originYaw"
+        >
+      >;
     }) => {
       if (revision !== sourceRevisionRef.current) {
         URL.revokeObjectURL(previewObjectUrl);
@@ -470,9 +542,13 @@ export default function Home() {
       );
       setSettings((current) => ({
         ...current,
-        baseName: suggestedName || current.baseName,
+        baseName:
+          (settingsOverride?.baseName ?? suggestedName) || current.baseName,
         // A different page or file can use a different drawing scale.
-        resolution: DEFAULTS.resolution,
+        resolution: settingsOverride?.resolution ?? DEFAULTS.resolution,
+        originX: settingsOverride?.originX ?? current.originX,
+        originY: settingsOverride?.originY ?? current.originY,
+        originYaw: settingsOverride?.originYaw ?? current.originYaw,
       }));
       return true;
     },
@@ -617,7 +693,9 @@ export default function Home() {
 
   const loadPdf = async (file: File) => {
     const sourceRevision = ++sourceRevisionRef.current;
+    cancelPipelineLoad();
     disposePdfDocument();
+    releasePipelineDraft();
     releaseGeneratedFiles();
     setConfirmedScaleRevision(null);
     invalidateMapReview();
@@ -688,7 +766,9 @@ export default function Home() {
 
   const loadImage = (file: File) => {
     const sourceRevision = ++sourceRevisionRef.current;
+    cancelPipelineLoad();
     disposePdfDocument();
+    releasePipelineDraft();
     releaseGeneratedFiles();
     setConfirmedScaleRevision(null);
     invalidateMapReview();
@@ -763,11 +843,140 @@ export default function Home() {
     image.src = objectUrl;
   };
 
+  const loadPipelineBundle = async (file: File) => {
+    const sourceRevision = ++sourceRevisionRef.current;
+    cancelPipelineLoad();
+    const loadAbort = new AbortController();
+    pipelineLoadAbortRef.current = loadAbort;
+    disposePdfDocument();
+    releasePipelineDraft();
+    releaseGeneratedFiles();
+    setConfirmedScaleRevision(null);
+    invalidateMapReview();
+    grayscalePixelsRef.current = null;
+    processedMapRef.current = null;
+    setImageMeta(null);
+    setEditorPixels(null);
+    setProcessedMeta(null);
+    setPreviewUrl("");
+    setPdfMeta(null);
+    setMessage(null);
+    setOccupancyPreview("");
+    setIsLoadingFile(true);
+
+    let pendingSourceUrl = "";
+    let pendingCandidateUrl = "";
+    let pendingOverlayUrl = "";
+
+    try {
+      const bundle = await loadMapforgeReviewBundle(file, {
+        signal: loadAbort.signal,
+      });
+      pendingSourceUrl = bundle.sourcePreviewUrl;
+      pendingCandidateUrl = bundle.candidatePreviewUrl;
+      pendingOverlayUrl = bundle.overlayPreviewUrl;
+
+      if (sourceRevision !== sourceRevisionRef.current) return;
+
+      const { manifest } = bundle;
+      const pageNumber =
+        manifest.source.kind === "pdf" ? manifest.source.pdf.page : null;
+      const scaleDenominatorValue =
+        manifest.source.kind === "pdf"
+          ? manifest.source.pdf.scale_denominator
+          : null;
+      const pageSuffix = pageNumber === null ? "" : `_page_${pageNumber}`;
+      const suggestedName = cleanBaseName(
+        `${manifest.source.name.replace(/\.[^.]+$/, "")}${pageSuffix}`,
+      );
+
+      const committed = commitRaster({
+        grayscalePixels: bundle.grayscalePixels,
+        width: manifest.raster.width,
+        height: manifest.raster.height,
+        previewObjectUrl: bundle.sourcePreviewUrl,
+        source: {
+          name: manifest.source.name,
+          size: bundle.sourceSize,
+        },
+        revision: sourceRevision,
+        // A bundle raster has its own provenance. It is not a live PDF.js document.
+        nextPdfMeta: null,
+        settingsOverride: {
+          baseName: suggestedName || DEFAULTS.baseName,
+          resolution: String(manifest.raster.resolution),
+          originX: yamlNumber(manifest.origin[0]),
+          originY: yamlNumber(manifest.origin[1]),
+          originYaw: yamlNumber(manifest.origin[2]),
+        },
+      });
+      if (!committed) return;
+      pendingSourceUrl = "";
+
+      const draft: PipelineDraft = {
+        candidatePixels: bundle.candidatePixels,
+        candidatePreviewUrl: bundle.candidatePreviewUrl,
+        overlayPreviewUrl: bundle.overlayPreviewUrl,
+        sourceKind: manifest.source.kind,
+        sourceName: manifest.source.name,
+        resolution: manifest.raster.resolution,
+        origin: [manifest.origin[0], manifest.origin[1], manifest.origin[2]],
+        pageNumber,
+        scaleDenominator: scaleDenominatorValue,
+        modelName: manifest.model.name,
+        modelVersion: manifest.model.version,
+        warnings: manifest.warnings.slice(),
+      };
+      pipelineDraftRef.current = draft;
+      setPipelineDraft(draft);
+      setEditorBaselineKind("threshold");
+      setPipelinePreviewKind("overlay");
+      pendingCandidateUrl = "";
+      pendingOverlayUrl = "";
+      setMessage({
+        type: "success",
+        text: "Pipeline bundle loaded locally. Review the draft, then apply it explicitly if it is useful.",
+      });
+    } catch (error) {
+      if (sourceRevision === sourceRevisionRef.current) {
+        setMessage({
+          type: "error",
+          text:
+            error instanceof Error
+              ? `The Pipeline bundle could not be loaded: ${error.message}`
+              : "The Pipeline bundle could not be loaded.",
+        });
+      }
+    } finally {
+      if (pendingSourceUrl) URL.revokeObjectURL(pendingSourceUrl);
+      if (pendingCandidateUrl) URL.revokeObjectURL(pendingCandidateUrl);
+      if (pendingOverlayUrl) URL.revokeObjectURL(pendingOverlayUrl);
+      if (pipelineLoadAbortRef.current === loadAbort) {
+        pipelineLoadAbortRef.current = null;
+      }
+      if (sourceRevision === sourceRevisionRef.current) {
+        setIsLoadingFile(false);
+      }
+    }
+  };
+
   const loadFile = (file: File) => {
+    if (isMapforgeBundleFile(file)) {
+      if (file.size > MAPFORGE_MAX_ARCHIVE_BYTES) {
+        setMessage({
+          type: "error",
+          text: "The Pipeline bundle is larger than 256 MB. Choose a smaller bundle.",
+        });
+        return;
+      }
+      void loadPipelineBundle(file);
+      return;
+    }
+
     if (!isSupportedMapFile(file)) {
       setMessage({
         type: "error",
-        text: "Choose a PDF, PNG, JPG, or JPEG floor plan.",
+        text: "Choose a PDF, PNG, JPG, or JPEG floor plan. Pipeline drafts must use the .mapforge.zip filename.",
       });
       return;
     }
@@ -836,8 +1045,29 @@ export default function Home() {
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragging(false);
+    if (isLoadingFile) return;
     const file = event.dataTransfer.files?.[0];
     if (file) loadFile(file);
+  };
+
+  const selectEditorBaseline = (kind: EditorBaselineKind) => {
+    if (kind === editorBaselineKind) return;
+    if (kind === "pipeline" && !pipelineDraftRef.current) return;
+
+    // Clear the old editor snapshot immediately. CleanupEditor will publish the
+    // newly selected baseline through the normal result path after it resets.
+    processedMapRef.current = null;
+    setProcessedMeta(null);
+    invalidateMapReview();
+    releaseGeneratedFiles();
+    setEditorBaselineKind(kind);
+    setMessage({
+      type: "success",
+      text:
+        kind === "pipeline"
+          ? "Pipeline draft applied as the editor baseline. Review every wall and opening before export."
+          : "Raw threshold restored as the editor baseline. The current crop is preserved.",
+    });
   };
 
   const prepareFinalMap = async () => {
@@ -846,6 +1076,8 @@ export default function Home() {
         type: "error",
         text: pdfMeta
           ? "Confirm the selected printed PDF scale before preparing the final map."
+          : pipelineDraft
+            ? "Confirm the locked Pipeline bundle resolution before preparing the final map."
           : "Confirm the calibrated image resolution before preparing the final map.",
       });
       return;
@@ -938,6 +1170,8 @@ export default function Home() {
         type: "error",
         text: pdfMeta
           ? "Confirm that the selected printed PDF scale matches the title block."
+          : pipelineDraft
+            ? "Confirm that the locked Pipeline bundle resolution matches the source floor plan."
           : "Confirm that the current image resolution matches a known distance.",
       });
       return;
@@ -1086,11 +1320,15 @@ export default function Home() {
     scaleDenominator,
     PDF_DESIRED_RESOLUTION,
   );
+  // Direct PDFs and verified bundles both carry a fixed raster resolution.
+  const resolutionIsLocked = Boolean(pdfMeta || pipelineDraft);
   const scaleSelectionMatchesRaster = Boolean(
     imageMeta &&
-      (!pdfMeta ||
-        (pdfMeta.scaleDenominator === scaleDenominator &&
-          pdfMeta.resolution === PDF_DESIRED_RESOLUTION)),
+      (pipelineDraft
+        ? resolutionNumber === pipelineDraft.resolution
+        : !pdfMeta ||
+          (pdfMeta.scaleDenominator === scaleDenominator &&
+            pdfMeta.resolution === PDF_DESIRED_RESOLUTION)),
   );
   const scaleIsConfirmed = Boolean(
     imageMeta &&
@@ -1103,6 +1341,22 @@ export default function Home() {
   );
   const reviewReadyForExport =
     scaleIsConfirmed && mapIsConfirmed && !isLoadingFile && !isPreparingFinalMap;
+  const displayedPreviewUrl =
+    previewMode === "original"
+      ? previewUrl
+      : previewMode === "pipeline" && pipelineDraft
+        ? pipelinePreviewKind === "overlay"
+          ? pipelineDraft.overlayPreviewUrl
+          : pipelineDraft.candidatePreviewUrl
+        : occupancyPreview || previewUrl;
+  const displayedPreviewLabel =
+    previewMode === "original"
+      ? "Original"
+      : previewMode === "pipeline"
+        ? pipelinePreviewKind === "overlay"
+          ? "Pipeline overlay"
+          : "Pipeline binary draft"
+        : "Binary occupancy";
 
   let displayedOutputOrigin: { x: number; y: number } | null = null;
   const displayedCrop = finalMap?.crop ?? processedMeta?.crop;
@@ -1145,9 +1399,9 @@ export default function Home() {
           Turn a floor plan into a <em>ROS map pair.</em>
         </h1>
         <p>
-          Upload an image or PDF floor plan, crop and clean drafting artifacts,
-          calibrate its scale, then export a reviewed occupancy PGM with
-          matching ROS 2 YAML.
+          Import a local Pipeline draft or upload an image or PDF floor plan,
+          crop and clean drafting artifacts, verify its scale, then export a
+          reviewed occupancy PGM with matching ROS 2 YAML.
         </p>
         <div className="hero-notes" aria-label="Application highlights">
           <span>Runs locally in your browser</span>
@@ -1163,7 +1417,9 @@ export default function Home() {
               <span className="step-number">01</span>
               <h2>Map image</h2>
             </div>
-            <span className="panel-kicker">PDF / PNG / JPG / JPEG</span>
+            <span className="panel-kicker">
+              .MAPFORGE.ZIP / PDF / PNG / JPG / JPEG
+            </span>
           </div>
 
           {!imageMeta ? (
@@ -1191,9 +1447,10 @@ export default function Home() {
                 ref={fileInputRef}
                 className="visually-hidden"
                 type="file"
-                accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+                disabled={isLoadingFile}
+                accept=".mapforge.zip,.pdf,.png,.jpg,.jpeg,application/zip,application/pdf,image/png,image/jpeg"
                 onChange={handleFileInput}
-                aria-label="Upload floor plan PDF or image"
+                aria-label="Upload Pipeline bundle, floor plan PDF, or image"
               />
               <div className="upload-glyph" aria-hidden="true">
                 <span />
@@ -1201,7 +1458,10 @@ export default function Home() {
               <h3>
                 {isLoadingFile ? "Reading your floor plan…" : "Drop your floor plan here"}
               </h3>
-              <p>PDF up to 50 MB, or PNG / JPG up to 25 MB</p>
+              <p>
+                Pipeline bundle up to 256 MB, PDF up to 50 MB, or PNG / JPG up
+                to 25 MB
+              </p>
               <button type="button" className="secondary-button" tabIndex={-1}>
                 Choose file
               </button>
@@ -1226,6 +1486,16 @@ export default function Home() {
                   >
                     Raw threshold
                   </button>
+                  {pipelineDraft && (
+                    <button
+                      type="button"
+                      className={previewMode === "pipeline" ? "active" : ""}
+                      onClick={() => setPreviewMode("pipeline")}
+                      aria-pressed={previewMode === "pipeline"}
+                    >
+                      Pipeline draft
+                    </button>
+                  )}
                 </div>
                 <button
                   type="button"
@@ -1238,11 +1508,97 @@ export default function Home() {
                   ref={fileInputRef}
                   className="visually-hidden"
                   type="file"
-                  accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+                  disabled={isLoadingFile}
+                  accept=".mapforge.zip,.pdf,.png,.jpg,.jpeg,application/zip,application/pdf,image/png,image/jpeg"
                   onChange={handleFileInput}
-                  aria-label="Replace floor plan PDF or image"
+                  aria-label="Replace Pipeline bundle, floor plan PDF, or image"
                 />
               </div>
+              {pipelineDraft && (
+                <section
+                  className="pipeline-review-card"
+                  aria-labelledby="pipeline-review-title"
+                >
+                  <div className="pipeline-review-heading">
+                    <div>
+                      <span className="pipeline-badge">External suggestion</span>
+                      <h3 id="pipeline-review-title">Pipeline draft review</h3>
+                    </div>
+                    <span className="pipeline-model">
+                      {pipelineDraft.modelName} · {pipelineDraft.modelVersion}
+                    </span>
+                  </div>
+                  <p>
+                    The source remains unchanged. Applying this binary draft only
+                    replaces the editor baseline; it never bypasses scale or final-map
+                    confirmation.
+                  </p>
+                  <div className="pipeline-review-actions">
+                    <div
+                      className="pipeline-preview-switch"
+                      role="group"
+                      aria-label="Pipeline draft preview"
+                    >
+                      <button
+                        type="button"
+                        className={pipelinePreviewKind === "overlay" ? "active" : ""}
+                        onClick={() => {
+                          setPipelinePreviewKind("overlay");
+                          setPreviewMode("pipeline");
+                        }}
+                        aria-pressed={pipelinePreviewKind === "overlay"}
+                      >
+                        Source overlay
+                      </button>
+                      <button
+                        type="button"
+                        className={pipelinePreviewKind === "candidate" ? "active" : ""}
+                        onClick={() => {
+                          setPipelinePreviewKind("candidate");
+                          setPreviewMode("pipeline");
+                        }}
+                        aria-pressed={pipelinePreviewKind === "candidate"}
+                      >
+                        Binary draft
+                      </button>
+                    </div>
+                    {editorBaselineKind === "pipeline" ? (
+                      <button
+                        type="button"
+                        className="pipeline-revert-button"
+                        onClick={() => selectEditorBaseline("threshold")}
+                      >
+                        Revert to raw threshold
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="pipeline-apply-button"
+                        onClick={() => selectEditorBaseline("pipeline")}
+                      >
+                        Apply Pipeline draft
+                      </button>
+                    )}
+                  </div>
+                  <small>
+                    Apply or revert clears current manual edits and undo history while
+                    preserving the current crop.
+                  </small>
+                  {pipelineDraft.warnings.length > 0 && (
+                    <details className="pipeline-warnings" open>
+                      <summary>
+                        Review {pipelineDraft.warnings.length.toLocaleString()} pipeline
+                        warning{pipelineDraft.warnings.length === 1 ? "" : "s"}
+                      </summary>
+                      <ul>
+                        {pipelineDraft.warnings.map((warning, index) => (
+                          <li key={`${index}-${warning}`}>{warning}</li>
+                        ))}
+                      </ul>
+                    </details>
+                  )}
+                </section>
+              )}
               {pdfMeta && (
                 <div className="pdf-page-bar" aria-label="PDF page controls">
                   <div>
@@ -1299,6 +1655,25 @@ export default function Home() {
                       <small>for 0.05 metres per pixel</small>
                     </div>
                   </>
+                ) : pipelineDraft ? (
+                  <>
+                    <div className="scale-result">
+                      <span>Locked bundle resolution</span>
+                      <strong>{pipelineDraft.resolution} m/pixel</strong>
+                      <small>
+                        Re-run the external pipeline to change this value.
+                      </small>
+                    </div>
+                    <div className="scale-result">
+                      <span>Original source</span>
+                      <strong>
+                        {pipelineDraft.sourceKind === "pdf"
+                          ? `PDF page ${pipelineDraft.pageNumber} · 1:${pipelineDraft.scaleDenominator}`
+                          : pipelineDraft.sourceKind.toUpperCase()}
+                      </strong>
+                      <small>{pipelineDraft.sourceName}</small>
+                    </div>
+                  </>
                 ) : (
                   <div className="scale-result">
                     <span>Raster image resolution</span>
@@ -1324,6 +1699,10 @@ export default function Home() {
                   <span>
                     {pdfMeta
                       ? `I checked the title block and confirm this PDF is 1:${scaleDenominator}.`
+                      : pipelineDraft?.sourceKind === "pdf"
+                        ? `I checked page ${pipelineDraft.pageNumber} of the source PDF and confirm its 1:${pipelineDraft.scaleDenominator} scale and ${pipelineDraft.resolution} m/pixel bundle resolution.`
+                        : pipelineDraft
+                          ? `I checked a known distance and confirm the locked ${pipelineDraft.resolution} m/pixel bundle resolution.`
                       : "I checked a known distance and confirm this image resolution."}
                   </span>
                 </label>
@@ -1332,20 +1711,18 @@ export default function Home() {
                 {/* A local object URL is safe here and preserves the source image exactly. */}
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
-                  src={
-                    previewMode === "original"
-                      ? previewUrl
-                      : occupancyPreview || previewUrl
-                  }
-                  alt={`${previewMode === "original" ? "Original" : "Binary occupancy"} preview of ${imageMeta.name}`}
+                  src={displayedPreviewUrl}
+                  alt={`${displayedPreviewLabel} preview of ${imageMeta.name}`}
                 />
                 {isLoadingFile && (
                   <div className="rendering-badge" role="status">
-                    Rendering PDF page…
+                    Reading local map source…
                   </div>
                 )}
               </div>
-              <div className={`image-facts ${pdfMeta ? "has-pdf" : ""}`}>
+              <div
+                className={`image-facts ${pdfMeta || pipelineDraft ? "has-pdf" : ""}`}
+              >
                 <div>
                   <span>File</span>
                   <strong title={imageMeta.name}>{imageMeta.name}</strong>
@@ -1362,6 +1739,14 @@ export default function Home() {
                     <strong>PDF page {pdfMeta.pageNumber}</strong>
                   </div>
                 )}
+                {pipelineDraft && (
+                  <div>
+                    <span>Source</span>
+                    <strong>
+                      Pipeline bundle · {pipelineDraft.sourceKind.toUpperCase()}
+                    </strong>
+                  </div>
+                )}
                 <div>
                   <span>Size</span>
                   <strong>{formatBytes(imageMeta.size)}</strong>
@@ -1373,11 +1758,9 @@ export default function Home() {
           <div className="map-guidance">
             <span className="guidance-icon" aria-hidden="true">i</span>
             <p>
-              This first preview is only the raw threshold. Use the cleanup
-              editor below to review suggested removals, correct walls, test
-              connectivity, and calibrate scale before export. PDF pages are
-              rendered locally first; the app does not assume every PDF is a
-              navigable floor plan.
+              {pipelineDraft
+                ? "The Pipeline draft remains a suggestion until you apply it. Whether you use the draft or the raw threshold, review walls, openings, connectivity, and scale before export."
+                : "This first preview is only the raw threshold. Use the cleanup editor below to review suggested removals, correct walls, test connectivity, and calibrate scale before export. PDF pages are rendered locally first; the app does not assume every PDF is a navigable floor plan."}
             </p>
           </div>
         </article>
@@ -1386,11 +1769,36 @@ export default function Home() {
           <CleanupEditor
             key={uploadRevision}
             grayscalePixels={editorPixels}
+            initialBinaryPixels={
+              editorBaselineKind === "pipeline"
+                ? pipelineDraft?.candidatePixels ?? null
+                : null
+            }
+            baselineLabel={
+              editorBaselineKind === "pipeline"
+                ? "pipeline draft"
+                : "raw threshold"
+            }
             width={imageMeta.width}
             height={imageMeta.height}
             whiteCutoff={Number(settings.whiteCutoff)}
             currentResolution={resolutionNumber}
-            resolutionLocked={Boolean(pdfMeta)}
+            resolutionLocked={resolutionIsLocked}
+            resolutionLockTitle={
+              pipelineDraft
+                ? "Bundle manifest controls resolution"
+                : undefined
+            }
+            resolutionLockReason={
+              pipelineDraft
+                ? "Bundle resolution is locked to its validated manifest."
+                : undefined
+            }
+            resolutionLockAction={
+              pipelineDraft
+                ? "Re-run the external pipeline to change this value."
+                : undefined
+            }
             onResultChange={handleCleanupResult}
             onResolutionChange={handleCalibratedResolution}
           />
@@ -1406,7 +1814,21 @@ export default function Home() {
               type="button"
               className="text-button"
               onClick={() => {
-                setSettings(DEFAULTS);
+                setSettings({
+                  ...DEFAULTS,
+                  resolution: pipelineDraft
+                    ? String(pipelineDraft.resolution)
+                    : DEFAULTS.resolution,
+                  originX: pipelineDraft
+                    ? yamlNumber(pipelineDraft.origin[0])
+                    : DEFAULTS.originX,
+                  originY: pipelineDraft
+                    ? yamlNumber(pipelineDraft.origin[1])
+                    : DEFAULTS.originY,
+                  originYaw: pipelineDraft
+                    ? yamlNumber(pipelineDraft.origin[2])
+                    : DEFAULTS.originYaw,
+                });
                 setConfirmedScaleRevision(null);
                 invalidateMapReview();
                 releaseGeneratedFiles();
@@ -1441,7 +1863,7 @@ export default function Home() {
                   min="0.000001"
                   step="0.01"
                   value={settings.resolution}
-                  disabled={Boolean(pdfMeta)}
+                  disabled={resolutionIsLocked}
                   onChange={(event) =>
                     updateSetting("resolution", event.target.value)
                   }
@@ -1452,6 +1874,8 @@ export default function Home() {
               <small>
                 {pdfMeta
                   ? "PDF maps are locked to the required 0.05 m/pixel; the selected printed scale controls DPI."
+                  : pipelineDraft
+                    ? "Pipeline bundle resolution is locked to the validated manifest; re-run the pipeline to change it."
                   : "Use two known points in the editor to calibrate this raster image."}
               </small>
             </label>
