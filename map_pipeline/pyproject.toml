@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mapforge-pipeline"
+version = "0.1.0"
+description = "Local floor-plan preprocessing and review-bundle generator for MapApp"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.26,<3",
+  "Pillow>=10,<13",
+  "pypdfium2>=4.30,<6",
+]
+
+[project.scripts]
+mapforge-pipeline = "map_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["map_pipeline*"]

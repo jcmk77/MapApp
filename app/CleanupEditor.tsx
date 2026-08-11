@@ -49,11 +49,16 @@ type CleanupResult = {
 
 type CleanupEditorProps = {
   grayscalePixels: Uint8Array;
+  initialBinaryPixels?: Uint8Array | null;
+  baselineLabel?: string;
   width: number;
   height: number;
   whiteCutoff: number;
   currentResolution: number;
   resolutionLocked?: boolean;
+  resolutionLockTitle?: string;
+  resolutionLockReason?: string;
+  resolutionLockAction?: string;
   onResultChange: (result: CleanupResult) => void;
   onResolutionChange: (resolution: number) => void;
 };
@@ -170,11 +175,18 @@ function downsampleMask(
 
 export default function CleanupEditor({
   grayscalePixels,
+  initialBinaryPixels = null,
+  baselineLabel = "raw threshold",
   width,
   height,
   whiteCutoff,
   currentResolution,
   resolutionLocked = false,
+  resolutionLockTitle = "PDF scale controls resolution",
+  resolutionLockReason =
+    "PDF resolution is determined by the confirmed printed scale.",
+  resolutionLockAction =
+    "Change and confirm the printed 1:250 or 1:400 scale above to rerender.",
   onResultChange,
   onResolutionChange,
 }: CleanupEditorProps) {
@@ -193,6 +205,7 @@ export default function CleanupEditor({
     width: number;
     height: number;
   } | null>(null);
+  const initialBinaryRef = useRef<Uint8Array | null>(initialBinaryPixels);
   const suggestionRef = useRef<Uint8Array | null>(null);
   const suggestionPreviewRef = useRef<{
     mask: Uint8Array;
@@ -272,6 +285,14 @@ export default function CleanupEditor({
       preserveEdits = false,
     ) => {
       try {
+        if (
+          initialBinaryPixels &&
+          initialBinaryPixels.length !== width * height
+        ) {
+          throw new RangeError(
+            "Initial binary pixels must match the full source dimensions.",
+          );
+        }
         const previousPixels = pixelsRef.current;
         const previousBaseline = baselineRef.current;
         const isFullImage =
@@ -292,7 +313,23 @@ export default function CleanupEditor({
               width: requestedCrop.right - requestedCrop.left,
               height: requestedCrop.bottom - requestedCrop.top,
             });
-        const binary = binarizePixels(result.pixels, whiteCutoff);
+        const initialBinaryResult = initialBinaryPixels
+          ? isFullImage
+            ? {
+                pixels: initialBinaryPixels,
+                width,
+                height,
+              }
+            : cropPixels(initialBinaryPixels, width, height, {
+                x: requestedCrop.left,
+                y: requestedCrop.top,
+                width: requestedCrop.right - requestedCrop.left,
+                height: requestedCrop.bottom - requestedCrop.top,
+              })
+          : null;
+        const binary = initialBinaryResult
+          ? initialBinaryResult.pixels.slice()
+          : binarizePixels(result.pixels, whiteCutoff);
         const resultCrop: CropBounds = {
           left: result.crop.x,
           top: result.crop.y,
@@ -340,7 +377,14 @@ export default function CleanupEditor({
         );
       }
     },
-    [clearTransientOverlays, grayscalePixels, height, whiteCutoff, width],
+    [
+      clearTransientOverlays,
+      grayscalePixels,
+      height,
+      initialBinaryPixels,
+      whiteCutoff,
+      width,
+    ],
   );
 
   useEffect(() => {
@@ -348,19 +392,30 @@ export default function CleanupEditor({
       sourceRef.current?.pixels !== grayscalePixels ||
       sourceRef.current?.width !== width ||
       sourceRef.current?.height !== height;
+    const initialBinaryChanged =
+      initialBinaryRef.current !== initialBinaryPixels;
 
     sourceRef.current = { pixels: grayscalePixels, width, height };
+    initialBinaryRef.current = initialBinaryPixels;
     const nextCrop = sourceChanged
       ? fullCrop(width, height)
       : cropRef.current;
     replaceWorkspace(
       nextCrop,
       sourceChanged
-        ? "Image ready. Crop away borders and title blocks before cleanup."
-        : "White cutoff changed. Manual edits were preserved; undo history was reset.",
-      !sourceChanged,
+        ? initialBinaryPixels
+          ? "Applied pipeline draft ready. Review every wall and opening before export."
+          : "Image ready. Crop away borders and title blocks before cleanup."
+        : initialBinaryChanged
+          ? initialBinaryPixels
+            ? "Applied pipeline draft ready. The current crop was preserved; review every wall and opening."
+            : "Restored the raw threshold baseline. The current crop was preserved."
+          : initialBinaryPixels
+            ? "The applied pipeline draft is unchanged. Manual edits were preserved; undo history was reset."
+            : "White cutoff changed. Manual edits were preserved; undo history was reset.",
+      !sourceChanged && !initialBinaryChanged,
     );
-  }, [grayscalePixels, height, replaceWorkspace, width]);
+  }, [grayscalePixels, height, initialBinaryPixels, replaceWorkspace, width]);
 
   const renderCanvas = useCallback(() => {
     const canvas = canvasRef.current;
@@ -1038,7 +1093,7 @@ export default function CleanupEditor({
     setUndoCount(0);
     setRedoCount(0);
     clearTransientOverlays();
-    setStatus("All edits in the current crop were reset.");
+    setStatus(`All edits were reset to the ${baselineLabel} baseline.`);
     setRevision((current) => current + 1);
     publishResult();
   };
@@ -1525,7 +1580,7 @@ export default function CleanupEditor({
             disabled={resolutionLocked}
             title={
               resolutionLocked
-                ? "PDF resolution is determined by the confirmed printed scale."
+                ? resolutionLockReason
                 : undefined
             }
           >
@@ -1661,10 +1716,10 @@ export default function CleanupEditor({
         {resolutionLocked ? (
           <div className="cleanup-calibration-controls cleanup-calibration-locked">
             <div>
-              <strong>PDF scale controls resolution</strong>
+              <strong>{resolutionLockTitle}</strong>
               <span>
-                Current: {currentResolution.toPrecision(6)} m/pixel. Change and
-                confirm the printed 1:250 or 1:400 scale above to rerender.
+                Current: {currentResolution.toPrecision(6)} m/pixel.{" "}
+                {resolutionLockAction}
               </span>
             </div>
           </div>

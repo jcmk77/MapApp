@@ -38,3 +38,9 @@ yarn-error.log*
 /.wrangler/
 /outputs/
 /work/
+
+# Python pipeline build and test artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+/map_pipeline/build/
